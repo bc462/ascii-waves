@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""ASCII waves: an animated top-down ocean washing onto a beach, in the terminal.
+
+Inspired by a reel by leo.code.art. Standard library only.
+
+    python3 waves.py              # run until q / Ctrl-C
+    python3 waves.py --fps 30 --seconds 16
+    python3 waves.py --frames 3 --size 100x30 > out.ans   # headless render
+"""
+
+import argparse
+import math
+import os
+import select
+import shutil
+import signal
+import sys
+import time
+
+SECONDS = 12.0                 # length of one seamless loop
+SWELL = (3, 0.085)             # (sets of waves per loop, run-up height)
+FOAM = " .:~+ox0O8@"           # foam density ramp, thin -> thick
+SAND = ".,:;:+x"               # sand texture ramp
+BG = (5, 9, 11)                # background colour
+
+EDGE = 0.60                    # mean waterline position across the screen
+BREAK = 0.30                   # where the swell starts to break
+TEX = 128                      # side of the periodic noise textures
+
+DEEP = (24, 62, 68)
+TEAL = (70, 140, 136)
+WHITE = (232, 244, 240)
+SAND_DRY = (104, 70, 46)
+SAND_WET = (52, 36, 28)
+SPECK = (236, 140, 62)
+
+
+# --------------------------------------------------------------------------
+# noise
+
+
+def _periodic_value_noise(rng, size, cell):
+    """Smooth value noise on a size*size torus, lattice every `cell` pixels."""
+    n = size // cell
+    lat = [[rng.random() for _ in range(n)] for _ in range(n)]
+    out = [0.0] * (size * size)
+    for y in range(size):
+        gy, fy = divmod(y, cell)
+        ty = fy / cell
+        ty = ty * ty * (3 - 2 * ty)
+        r0, r1 = lat[gy % n], lat[(gy + 1) % n]
+        for x in range(size):
+            gx, fx = divmod(x, cell)
+            tx = fx / cell
+            tx = tx * tx * (3 - 2 * tx)
+            a = r0[gx % n] + (r0[(gx + 1) % n] - r0[gx % n]) * tx
+            b = r1[gx % n] + (r1[(gx + 1) % n] - r1[gx % n]) * tx
+            out[y * size + x] = a + (b - a) * ty
+    return out
+
+
+def _fbm(rng, size, cells, gain=0.5):
+    layers = [_periodic_value_noise(rng, size, c) for c in cells]
+    weights = [gain ** i for i in range(len(cells))]
+    total = sum(weights)
+    out = [sum(w * layer[i] for w, layer in zip(weights, layers)) / total
+           for i in range(size * size)]
+    lo, hi = min(out), max(out)
+    return [(v - lo) / (hi - lo) for v in out]
+
+
+def _mulberry32(seed):
+    """Tiny seeded PRNG, identical to the one in web/waves.js."""
+    state = [seed & 0xFFFFFFFF]
+
+    def rand():
+        state[0] = (state[0] + 0x6D2B79F5) & 0xFFFFFFFF
+        z = state[0]
+        z = ((z ^ (z >> 15)) * (z | 1)) & 0xFFFFFFFF
+        z ^= (z + (((z ^ (z >> 7)) * (z | 61)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        return ((z ^ (z >> 14)) & 0xFFFFFFFF) / 4294967296.0
+    return rand
+
+
+class _Rng:
+    def __init__(self, seed):
+        self.random = _mulberry32(seed)
+
+
+_RNG = _Rng(7)
+LACE = _fbm(_RNG, TEX, (8, 4), 0.7)     # fine foam lace
+BLOTCH = _fbm(_RNG, TEX, (32, 16))      # big foam patches
+GRAIN = [_RNG.random() for _ in range(TEX * TEX)]
+
+
+# --------------------------------------------------------------------------
+# geometry
+
+
+class Grid:
+    """Per-cell constants for a terminal of `cols` x `rows`."""
+
+    def __init__(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        cells = []
+        xs = max(cols - 1, 1)
+        ys = max(rows - 1, 1)
+        for r in range(rows):
+            for c in range(cols):
+                xn, yn = c / xs, r / ys
+                u = 0.56 * xn + 0.44 * yn               # 0 = open sea, 1 = dunes
+                s = int((xn - yn + 1.0) * 127.5)        # along-shore bin 0..255
+                ny = r * 2                              # cells are ~2:1 tall
+                cells.append((u, s, c, ny))
+        self.cells = cells
+        self.sand = [_sand_cell(c, ny) for (_, _, c, ny) in cells]
+
+
+def _sand_cell(x, y):
+    g = GRAIN[(y % TEX) * TEX + (x % TEX)]
+    b = BLOTCH[((y * 3) % TEX) * TEX + ((x * 3) % TEX)]
+    speck = g > 0.93
+    level = 0.15 + 0.6 * b + 0.25 * g
+    ch = SAND[min(len(SAND) - 1, int(level * len(SAND)))]
+    if speck:
+        ch = "o" if g > 0.985 else "*"
+    return ch, speck, level
+
+
+# --------------------------------------------------------------------------
+# the four pieces of a frame
+
+
+def drift(t, swell):
+    """Waterline position and velocity: a fast rush up, a slow backwash."""
+    sets, amp = swell
+    p = (t / SECONDS * sets) % 1.0
+    rush = 0.26
+    if p < rush:
+        q = p / rush
+        e = 1 - (1 - q) ** 2
+        de = 2 * (1 - q) / rush
+    else:
+        q = (p - rush) / (1 - rush)
+        e = 0.5 * (1 + math.cos(math.pi * q))
+        de = -0.5 * math.pi * math.sin(math.pi * q) / (1 - rush)
+    edge = EDGE + amp * (e - 0.5)
+    v = amp * de * sets / SECONDS
+    return edge, v
+
+
+def _shoreline(t, edge):
+    """Waterline per along-shore bin: wobbles but loops with t."""
+    w = 2 * math.pi * t / SECONDS
+    line = []
+    for i in range(256):
+        s = i / 255
+        line.append(edge
+                    + 0.022 * math.sin(2 * math.pi * 2 * s + w)
+                    + 0.013 * math.sin(2 * math.pi * 5 * s - 2 * w + 1.3)
+                    + 0.020 * (BLOTCH[(i // 2) * 7 % TEX * TEX + i % TEX] - 0.5))
+    return line
+
+
+def beach(t, edge, grid):
+    """Sand characters and colours; wet sand darkens below the high-water mark."""
+    high = EDGE + SWELL[1] * 0.5 + 0.02
+    chars, rgb = [], []
+    for (u, _, _, _), (ch, speck, level) in zip(grid.cells, grid.sand):
+        wet = min(1.0, max(0.0, (high - u) / 0.07))
+        if speck:
+            k = 1.0 - 0.45 * wet
+            col = (SPECK[0] * k, SPECK[1] * k, SPECK[2] * k)
+        else:
+            base = [d + (w - d) * wet for d, w in zip(SAND_DRY, SAND_WET)]
+            k = 0.35 + 0.8 * level
+            col = (base[0] * k, base[1] * k, base[2] * k)
+        chars.append(ch)
+        rgb.append(col)
+    return chars, rgb
+
+
+def sea(t, edge, v, foam, swell, grid, chars, rgb):
+    """Paint water and foam over the beach wherever the sea currently is."""
+    sets, amp = swell
+    p = (t / SECONDS * sets) % 1.0
+    line = _shoreline(t, edge)
+    low = EDGE - amp * 0.5
+
+    # incoming bore: breaks at BREAK halfway through the set, meets the
+    # backwash at the low-water mark just as the next rush begins
+    bore = None
+    if p >= 0.45:
+        k = (p - 0.45) / 0.55
+        bore = BREAK + (low - 0.015 - BREAK) * k ** 0.85
+
+    # noise drifts shoreward; offsets wrap the texture a whole number of
+    # times per loop so the animation is seamless
+    loop = t / SECONDS
+    flow = int(loop * TEX * 4)
+    slow = int(loop * TEX * 1)
+    side = int(loop * TEX * 1)
+    rushing = v > 0
+    top = len(foam) - 1
+    swell_phase = p
+
+    for i, (u, s, x, y) in enumerate(grid.cells):
+        lace = LACE[((y - flow) % TEX) * TEX + ((x - flow + side) % TEX)]
+        blot = BLOTCH[((y - slow) % TEX) * TEX + ((x - slow) % TEX)]
+        # ragged waterline: the noise eats into the straight edge
+        d = u - line[s] + 0.06 * (blot - 0.5) + 0.025 * (lace - 0.5)
+        if d > 0.0:
+            # just-exposed sand glistens as the backwash pulls away
+            if not rushing and d < 0.03:
+                g = 1.0 - d / 0.03
+                r0, g0, b0 = rgb[i]
+                rgb[i] = (r0 + 45 * g, g0 + 50 * g, b0 + 50 * g)
+            continue
+
+        grain = GRAIN[(y % TEX) * TEX + (x % TEX)] - 0.5
+        n = 0.5 + 2.0 * (lace - 0.5) + 0.35 * grain     # sharpened lace
+        n = 0.0 if n < 0 else (1.0 if n > 1 else n)
+        if u < BREAK:
+            # open water: ripples plus unbroken swell lines rolling shoreward
+            ph = (u - BREAK + 0.03 * (blot - 0.5)) / 0.13 - swell_phase
+            crest = (0.5 + 0.5 * math.cos(2 * math.pi * ph)) ** 2
+            steep = u / BREAK
+            energy = (0.1 + 0.6 * steep * steep) * crest * (0.4 + blot)
+        else:
+            dist = -d                                   # distance to waterline
+            zone = min(1.0, (u - BREAK) / 0.10)
+            # big drifting foam patches across the surf zone
+            patch = (blot - 0.35) / 0.35
+            patch = 0.0 if patch < 0 else (1.0 if patch > 1 else patch)
+            energy = 0.75 * patch * zone
+            # swash: thick white foam riding the waterline
+            energy += 1.2 * math.exp(-dist / (0.12 if rushing else 0.07))
+            if bore is not None:
+                b = bore + 0.04 * (blot - 0.5) - u
+                if b > -0.02:
+                    energy += 1.0 * math.exp(-abs(b) / 0.03) + 0.35 * math.exp(-max(b, 0) / 0.12)
+        # foam breaks up into lace: more energy, more of the lace survives
+        if energy > 1.3:
+            energy = 1.3
+        f = energy * 1.1 - 0.8 * (1.0 - n)
+        base = 0.12 + 0.24 * n * (0.6 + 0.8 * blot)     # water texture
+        if f < base:
+            f = base
+
+        if f > 1.0:
+            f = 1.0
+        chars[i] = foam[int(f * top + 0.5)]
+        if f < 0.45:
+            k = f / 0.45
+            rgb[i] = (DEEP[0] + (TEAL[0] - DEEP[0]) * k,
+                      DEEP[1] + (TEAL[1] - DEEP[1]) * k,
+                      DEEP[2] + (TEAL[2] - DEEP[2]) * k)
+        else:
+            k = (f - 0.45) / 0.55
+            rgb[i] = (TEAL[0] + (WHITE[0] - TEAL[0]) * k,
+                      TEAL[1] + (WHITE[1] - TEAL[1]) * k,
+                      TEAL[2] + (WHITE[2] - TEAL[2]) * k)
+    return chars, rgb
+
+
+def waves(t, grid):
+    t %= SECONDS
+    edge, v = drift(t, SWELL)
+    chars, rgb = beach(t, edge, grid)
+    surf = sea(t, edge, v, FOAM, SWELL, grid, chars, rgb)
+    return surf
+
+
+# --------------------------------------------------------------------------
+# output
+
+
+def to_ansi(chars, rgb, cols, rows, color=True, newline="\r\n"):
+    """One frame as a string; colour codes only where the colour changes."""
+    out = []
+    bg = "\x1b[48;2;%d;%d;%dm" % BG
+    for r in range(rows):
+        row = [bg] if color else []
+        last = None
+        base = r * cols
+        for i in range(base, base + cols):
+            ch = chars[i]
+            if color and ch != " ":
+                cr, cg, cb = rgb[i]
+                key = (int(cr) >> 2, int(cg) >> 2, int(cb) >> 2)
+                if key != last:
+                    last = key
+                    row.append("\x1b[38;2;%d;%d;%dm" % (key[0] << 2, key[1] << 2, key[2] << 2))
+            row.append(ch)
+        out.append("".join(row))
+    return newline.join(out)
+
+
+class Terminal:
+    """Alternate screen, hidden cursor, cbreak keys; all undone on exit."""
+
+    def __init__(self):
+        self.fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+        self.saved = None
+
+    def __enter__(self):
+        if self.fd is not None:
+            import termios
+            import tty
+            self.saved = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[48;2;%d;%d;%dm\x1b[2J" % BG)
+        sys.stdout.flush()
+        return self
+
+    def __exit__(self, *exc):
+        sys.stdout.write("\x1b[0m\x1b[2J\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        if self.saved is not None:
+            import termios
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+        return False
+
+    def key(self):
+        if self.fd is None:
+            return None
+        if select.select([self.fd], [], [], 0)[0]:
+            return os.read(self.fd, 1).decode(errors="ignore")
+        return None
+
+
+def _interrupt(*_):
+    raise KeyboardInterrupt
+
+
+def run(args):
+    resized = [True]
+    # Ctrl-C and kill both unwind through Terminal.__exit__ to restore the screen
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, _interrupt)
+    if hasattr(signal, "SIGWINCH"):
+        signal.signal(signal.SIGWINCH, lambda *_: resized.__setitem__(0, True))
+    grid = None
+    size = None
+    frame_time = 1.0 / args.fps
+    paused, t = False, args.start
+    last = time.monotonic()
+    with Terminal() as term:
+        while True:
+            now = time.monotonic()
+            if not paused:
+                t += (now - last) * args.speed
+            last = now
+            cur = shutil.get_terminal_size((80, 24))
+            if resized[0] or grid is None or cur != size:
+                resized[0] = False
+                size = cur
+                grid = Grid(max(cur.columns, 1), max(cur.lines, 1))
+                sys.stdout.write("\x1b[2J")
+            chars, rgb = waves(t, grid)
+            sys.stdout.write("\x1b[H" + to_ansi(chars, rgb, grid.cols, grid.rows))
+            sys.stdout.flush()
+            k = term.key()
+            if k in ("q", "Q", "\x1b"):
+                return
+            if k == " ":
+                paused = not paused
+            delay = frame_time - (time.monotonic() - now)
+            if delay > 0:
+                time.sleep(delay)
+
+
+def headless(args):
+    cols, rows = args.size
+    grid = Grid(cols, rows)
+    for n in range(args.frames):
+        t = args.start + n / args.fps
+        chars, rgb = waves(t, grid)
+        sys.stdout.write(to_ansi(chars, rgb, cols, rows, color=not args.no_color, newline="\n"))
+        sys.stdout.write("\x1b[0m\n\n" if not args.no_color else "\n\n")
+
+
+def _size(text):
+    w, _, h = text.lower().partition("x")
+    return int(w), int(h)
+
+
+def main(argv=None):
+    global SECONDS, SWELL
+    ap = argparse.ArgumentParser(description="ASCII ocean waves washing onto a beach.")
+    ap.add_argument("--fps", type=float, default=24, help="frames per second (default 24)")
+    ap.add_argument("--seconds", type=float, default=SECONDS,
+                    help="length of one seamless loop in seconds (default %g)" % SECONDS)
+    ap.add_argument("--sets", type=int, default=SWELL[0],
+                    help="waves per loop (default %d)" % SWELL[0])
+    ap.add_argument("--speed", type=float, default=1.0, help="time multiplier")
+    ap.add_argument("--start", type=float, default=0.0, help="start time in seconds")
+    ap.add_argument("--frames", type=int, default=0,
+                    help="headless: print N frames to stdout and exit")
+    ap.add_argument("--size", type=_size, default=(120, 40),
+                    help="headless frame size COLSxROWS (default 120x40)")
+    ap.add_argument("--no-color", action="store_true", help="headless: plain text")
+    args = ap.parse_args(argv)
+    if args.fps <= 0 or args.seconds <= 0 or args.sets < 1:
+        ap.error("--fps and --seconds must be positive, --sets at least 1")
+    SECONDS = args.seconds
+    SWELL = (args.sets, SWELL[1])
+    if args.frames:
+        headless(args)
+        return
+    if not sys.stdout.isatty():
+        ap.error("stdout is not a terminal; use --frames N for a headless render")
+    try:
+        run(args)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

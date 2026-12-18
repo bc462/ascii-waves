@@ -1,0 +1,2 @@
+# Only for tools/render.py (PNG/GIF previews). waves.py needs nothing but Python 3.
+Pillow==13.0.0
