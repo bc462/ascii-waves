@@ -2,14 +2,17 @@
 // Same FOAM ramp, colours, noise (same seed and PRNG) and seamless loop.
 "use strict";
 
-const SECONDS = 12.0;
-const SWELL = [3, 0.085];
+const SECONDS = 30.0;
+const SWELL = [3, 0.07];
 const FOAM = " .:~+ox0O8@";
 const SAND = ".,:;:+x";
 const BG = [5, 9, 11];
 const EDGE = 0.60;
 const BREAK = 0.30;
-const TEX = 128;
+const TEX = 256;
+const params = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
+const ZOOM = Math.max(1, parseInt(params.get("zoom") || "2", 10) || 2);
+const WAVELENGTH = 0.22;
 
 const DEEP = [24, 62, 68];
 const TEAL = [70, 140, 136];
@@ -85,7 +88,7 @@ for (let i = 0; i < GRAIN.length; i++) GRAIN[i] = rng();
 
 // ---------------------------------------------------------------- geometry
 
-function makeGrid(cols, rows) {
+function makeGrid(cols, rows, zoom = ZOOM) {
   const n = cols * rows;
   const grid = {
     cols, rows,
@@ -100,10 +103,11 @@ function makeGrid(cols, rows) {
       const xn = c / xs, yn = r / ys;
       grid.u[i] = 0.56 * xn + 0.44 * yn;
       grid.s[i] = Math.floor((xn - yn + 1.0) * 127.5);
-      grid.x[i] = c;
-      grid.y[i] = r * 2;
-      const g = GRAIN[mod(r * 2, TEX) * TEX + mod(c, TEX)];
-      const b = BLOTCH[mod(r * 6, TEX) * TEX + mod(c * 3, TEX)];
+      const nx = c * zoom, ny = r * 2 * zoom;
+      grid.x[i] = nx;
+      grid.y[i] = ny;
+      const g = GRAIN[mod(ny, TEX) * TEX + mod(nx, TEX)];
+      const b = BLOTCH[mod(ny * 3, TEX) * TEX + mod(nx * 3, TEX)];
       const level = 0.15 + 0.6 * b + 0.25 * g;
       let ch = SAND[Math.min(SAND.length - 1, Math.floor(level * SAND.length))];
       const speck = g > 0.93;
@@ -121,7 +125,7 @@ function makeGrid(cols, rows) {
 function drift(t, swell) {
   const [sets, amp] = swell;
   const p = mod(t / SECONDS * sets, 1.0);
-  const rush = 0.26;
+  const rush = 0.34;
   let e, de;
   if (p < rush) {
     const q = p / rush;
@@ -141,8 +145,8 @@ function shoreline(t, edge) {
   for (let i = 0; i < 256; i++) {
     const s = i / 255;
     line[i] = edge
-      + 0.022 * Math.sin(2 * Math.PI * 2 * s + w)
-      + 0.013 * Math.sin(2 * Math.PI * 5 * s - 2 * w + 1.3)
+      + 0.022 * Math.sin(2 * Math.PI * 3 * s + w)
+      + 0.013 * Math.sin(2 * Math.PI * 7 * s - 2 * w + 1.3)
       + 0.020 * (BLOTCH[mod(Math.floor(i / 2) * 7, TEX) * TEX + mod(i, TEX)] - 0.5);
   }
   return line;
@@ -177,7 +181,7 @@ function sea(t, edge, v, foam, swell, grid, chars, rgb) {
     bore = BREAK + (low - 0.015 - BREAK) * Math.pow(k, 0.85);
   }
   const loop = t / SECONDS;
-  const flow = Math.floor(loop * TEX * 4);
+  const flow = Math.floor(loop * TEX * 3);
   const slow = Math.floor(loop * TEX * 1);
   const side = Math.floor(loop * TEX * 1);
   const rushing = v > 0;
@@ -201,7 +205,7 @@ function sea(t, edge, v, foam, swell, grid, chars, rgb) {
     nn = nn < 0 ? 0 : nn > 1 ? 1 : nn;
     let energy;
     if (u < BREAK) {
-      const ph = (u - BREAK + 0.03 * (blot - 0.5)) / 0.13 - p;
+      const ph = (u - BREAK + 0.03 * (blot - 0.5)) / WAVELENGTH - p;
       const crest = (0.5 + 0.5 * Math.cos(2 * Math.PI * ph)) ** 2;
       const steep = u / BREAK;
       energy = (0.1 + 0.6 * steep * steep) * crest * (0.4 + blot);
@@ -243,7 +247,7 @@ function waves(t, grid, chars, rgb) {
 
 const canvas = document.getElementById("sea");
 const ctx = canvas.getContext("2d");
-const FONT_PX = 12;
+const FONT_PX = Math.max(4, parseInt(params.get("font") || "8", 10) || 8);
 let grid, chars, rgb, cw, ch;
 let paused = false, t = 0, last = performance.now();
 
@@ -294,7 +298,6 @@ function frame(now) {
 window.addEventListener("resize", resize);
 window.addEventListener("keydown", (e) => { if (e.key === " ") { paused = !paused; e.preventDefault(); } });
 canvas.addEventListener("click", () => { paused = !paused; });
-const params = new URLSearchParams(location.search);
 if (params.has("t")) { t = parseFloat(params.get("t")) || 0; paused = params.has("still"); }
 resize();
 requestAnimationFrame(frame);

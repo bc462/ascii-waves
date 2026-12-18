@@ -17,15 +17,17 @@ import signal
 import sys
 import time
 
-SECONDS = 12.0                 # length of one seamless loop
-SWELL = (3, 0.085)             # (sets of waves per loop, run-up height)
+SECONDS = 30.0                 # length of one seamless loop
+SWELL = (3, 0.07)              # (sets of waves per loop, run-up height)
 FOAM = " .:~+ox0O8@"           # foam density ramp, thin -> thick
 SAND = ".,:;:+x"               # sand texture ramp
 BG = (5, 9, 11)                # background colour
 
 EDGE = 0.60                    # mean waterline position across the screen
 BREAK = 0.30                   # where the swell starts to break
-TEX = 128                      # side of the periodic noise textures
+TEX = 256                      # side of the periodic noise textures
+ZOOM = 2                       # texels per cell: higher = zoomed further out
+WAVELENGTH = 0.22              # spacing of the swell lines offshore
 
 DEEP = (24, 62, 68)
 TEAL = (70, 140, 136)
@@ -100,8 +102,9 @@ GRAIN = [_RNG.random() for _ in range(TEX * TEX)]
 class Grid:
     """Per-cell constants for a terminal of `cols` x `rows`."""
 
-    def __init__(self, cols, rows):
+    def __init__(self, cols, rows, zoom=None):
         self.cols, self.rows = cols, rows
+        zoom = ZOOM if zoom is None else zoom
         cells = []
         xs = max(cols - 1, 1)
         ys = max(rows - 1, 1)
@@ -110,8 +113,9 @@ class Grid:
                 xn, yn = c / xs, r / ys
                 u = 0.56 * xn + 0.44 * yn               # 0 = open sea, 1 = dunes
                 s = int((xn - yn + 1.0) * 127.5)        # along-shore bin 0..255
-                ny = r * 2                              # cells are ~2:1 tall
-                cells.append((u, s, c, ny))
+                nx = c * zoom
+                ny = r * 2 * zoom                       # cells are ~2:1 tall
+                cells.append((u, s, nx, ny))
         self.cells = cells
         self.sand = [_sand_cell(c, ny) for (_, _, c, ny) in cells]
 
@@ -135,7 +139,7 @@ def drift(t, swell):
     """Waterline position and velocity: a fast rush up, a slow backwash."""
     sets, amp = swell
     p = (t / SECONDS * sets) % 1.0
-    rush = 0.26
+    rush = 0.34
     if p < rush:
         q = p / rush
         e = 1 - (1 - q) ** 2
@@ -156,8 +160,8 @@ def _shoreline(t, edge):
     for i in range(256):
         s = i / 255
         line.append(edge
-                    + 0.022 * math.sin(2 * math.pi * 2 * s + w)
-                    + 0.013 * math.sin(2 * math.pi * 5 * s - 2 * w + 1.3)
+                    + 0.022 * math.sin(2 * math.pi * 3 * s + w)
+                    + 0.013 * math.sin(2 * math.pi * 7 * s - 2 * w + 1.3)
                     + 0.020 * (BLOTCH[(i // 2) * 7 % TEX * TEX + i % TEX] - 0.5))
     return line
 
@@ -197,7 +201,7 @@ def sea(t, edge, v, foam, swell, grid, chars, rgb):
     # noise drifts shoreward; offsets wrap the texture a whole number of
     # times per loop so the animation is seamless
     loop = t / SECONDS
-    flow = int(loop * TEX * 4)
+    flow = int(loop * TEX * 3)
     slow = int(loop * TEX * 1)
     side = int(loop * TEX * 1)
     rushing = v > 0
@@ -222,7 +226,7 @@ def sea(t, edge, v, foam, swell, grid, chars, rgb):
         n = 0.0 if n < 0 else (1.0 if n > 1 else n)
         if u < BREAK:
             # open water: ripples plus unbroken swell lines rolling shoreward
-            ph = (u - BREAK + 0.03 * (blot - 0.5)) / 0.13 - swell_phase
+            ph = (u - BREAK + 0.03 * (blot - 0.5)) / WAVELENGTH - swell_phase
             crest = (0.5 + 0.5 * math.cos(2 * math.pi * ph)) ** 2
             steep = u / BREAK
             energy = (0.1 + 0.6 * steep * steep) * crest * (0.4 + blot)
@@ -386,13 +390,15 @@ def _size(text):
 
 
 def main(argv=None):
-    global SECONDS, SWELL
+    global SECONDS, SWELL, ZOOM
     ap = argparse.ArgumentParser(description="ASCII ocean waves washing onto a beach.")
     ap.add_argument("--fps", type=float, default=24, help="frames per second (default 24)")
     ap.add_argument("--seconds", type=float, default=SECONDS,
                     help="length of one seamless loop in seconds (default %g)" % SECONDS)
     ap.add_argument("--sets", type=int, default=SWELL[0],
                     help="waves per loop (default %d)" % SWELL[0])
+    ap.add_argument("--zoom", type=int, default=ZOOM,
+                    help="scene scale; higher shows a wider view (default %d)" % ZOOM)
     ap.add_argument("--speed", type=float, default=1.0, help="time multiplier")
     ap.add_argument("--start", type=float, default=0.0, help="start time in seconds")
     ap.add_argument("--frames", type=int, default=0,
@@ -401,10 +407,11 @@ def main(argv=None):
                     help="headless frame size COLSxROWS (default 120x40)")
     ap.add_argument("--no-color", action="store_true", help="headless: plain text")
     args = ap.parse_args(argv)
-    if args.fps <= 0 or args.seconds <= 0 or args.sets < 1:
-        ap.error("--fps and --seconds must be positive, --sets at least 1")
+    if args.fps <= 0 or args.seconds <= 0 or args.sets < 1 or args.zoom < 1:
+        ap.error("--fps and --seconds must be positive, --sets and --zoom at least 1")
     SECONDS = args.seconds
     SWELL = (args.sets, SWELL[1])
+    ZOOM = args.zoom
     if args.frames:
         headless(args)
         return
