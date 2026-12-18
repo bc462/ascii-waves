@@ -1,7 +1,8 @@
 # ascii-waves
 
-An animated ASCII ocean seen from above: waves roll in, break into foam and wash
-up a sandy beach, in your terminal (truecolor ANSI) or in a browser.
+An animated ASCII ocean seen from above: long, slow swells roll in, break into
+foam and wash up a sandy beach every ten seconds or so, in your terminal
+(truecolor ANSI) or in a browser.
 
 ![screenshot](docs/screenshot.png)
 
@@ -27,8 +28,9 @@ Options:
 | flag | default | meaning |
 | --- | --- | --- |
 | `--fps N` | 24 | frames per second |
-| `--seconds S` | 12 | length of one seamless loop |
-| `--sets N` | 3 | waves per loop |
+| `--seconds S` | 30 | length of one seamless loop |
+| `--sets N` | 3 | waves per loop (default: one every 10 s) |
+| `--zoom N` | 2 | scene scale; higher shows a wider view with finer foam |
 | `--speed X` | 1.0 | time multiplier |
 | `--start S` | 0 | start time |
 | `--frames N` | – | headless: print N frames to stdout and exit |
@@ -44,8 +46,10 @@ Options:
 ## Web version
 
 `web/` holds a dependency-free port (`index.html` + `waves.js`) that draws the
-identical frames on a canvas sized to the window. Click or press Space to pause.
-`?t=2.5&still` freezes a given moment.
+identical frames on a canvas sized to the window, using 8 px characters so a
+wide stretch of coast fits on screen. Click or press Space to pause.
+URL options: `?t=9&still` freezes a given moment, `?font=10` changes the
+character size, `?zoom=3` zooms the scene out further.
 
 ```sh
 python3 -m http.server -d web 8000   # then open http://localhost:8000
@@ -76,6 +80,6 @@ animation loops without a seam.
 ```sh
 python3 -m unittest discover -s tests   # includes a Python/JS parity test if node is installed
 pip install -r requirements-dev.txt     # Pillow, only for previews
-python3 tools/render.py docs/screenshot.png --size 180x56 --font-size 11 --time 2.5
-python3 tools/render.py docs/waves.gif --size 80x26 --font-size 9 --fps 8
+python3 tools/render.py docs/screenshot.png --size 180x56 --font-size 11 --time 9
+python3 tools/render.py docs/waves.gif --size 90x28 --font-size 8 --fps 4
 ```

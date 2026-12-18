@@ -33,6 +33,18 @@ class WavesTest(unittest.TestCase):
                 for p, q in zip(x, y):
                     self.assertAlmostEqual(p, q, places=6)
 
+    def test_calm_defaults(self):
+        # one wave set every 10 s, long swell lines, zoomed-out scene
+        self.assertEqual(waves.SECONDS / waves.SWELL[0], 10.0)
+        self.assertGreaterEqual(waves.WAVELENGTH, 0.2)
+        self.assertEqual(waves.ZOOM, 2)
+
+    def test_zoom_scales_texture_coordinates(self):
+        near, far = waves.Grid(10, 4, 1), waves.Grid(10, 4, 2)
+        for (u1, s1, x1, y1), (u2, s2, x2, y2) in zip(near.cells, far.cells):
+            self.assertEqual((u1, s1), (u2, s2))      # same composition
+            self.assertEqual((x2, y2), (x1 * 2, y1 * 2))
+
     def test_tiny_terminal(self):
         for cols, rows in ((1, 1), (2, 1), (1, 3)):
             chars, _ = waves.waves(0.5, waves.Grid(cols, rows))
@@ -41,7 +53,7 @@ class WavesTest(unittest.TestCase):
     def test_headless_cli(self):
         out = subprocess.run(
             [sys.executable, os.path.join(ROOT, "waves.py"), "--frames", "3",
-             "--size", "40x10", "--no-color"],
+             "--size", "40x10", "--zoom", "3", "--no-color"],
             capture_output=True, text=True, check=True).stdout
         frames = out.strip("\n").split("\n\n")
         self.assertEqual(len(frames), 3)
@@ -58,11 +70,11 @@ class WavesTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_web_port_matches_python(self):
-        for t in (0.0, 2.5, 9.1):
+        for t, zoom in ((0.0, 2), (2.5, 2), (9.1, 2), (21.7, 1), (14.2, 3)):
             js = json.loads(subprocess.run(
-                ["node", os.path.join(ROOT, "tests", "frame.mjs"), "70", "22", str(t)],
+                ["node", os.path.join(ROOT, "tests", "frame.mjs"), "70", "22", str(t), str(zoom)],
                 capture_output=True, text=True, check=True).stdout)
-            chars, rgb = waves.waves(t, waves.Grid(70, 22))
+            chars, rgb = waves.waves(t, waves.Grid(70, 22, zoom))
             self.assertEqual(chars, js["chars"])
             flat = [round(v) for col in rgb for v in col]
             self.assertEqual(flat, js["rgb"])
