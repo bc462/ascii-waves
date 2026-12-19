@@ -77,7 +77,8 @@ FOAM = " .:~+ox0O8@"
 
 def waves(t, grid):
     t %= SECONDS
-    edge, v = drift(t, SWELL)           # waterline: each wave rushes up, drains back
+    edge, v = drift(t, SWELL)           # waterline: each wave rushes up, drains back,
+                                        # overlapping waves blended smoothly
     chars, rgb = beach(t, edge, grid)   # sand texture, darkened where water just left
     surf = sea(t, edge, v, FOAM, SWELL, grid, chars, rgb)  # swells, chop + foam on top
 ```
@@ -86,7 +87,11 @@ Each loop holds `--sets` waves drawn from a seeded PRNG (the same one in both
 versions), so every wave has its own size, arrival time, rush and backwash
 speed, approach speed and reach up the beach, and its reach varies along the
 shore. Waves overlap: a new one rides up over the last one's backwash, and
-big waves come in sets. Ten smaller swells per loop come in between them and
+big waves come in sets. Where they meet, the two run-up curves are blended
+with a smooth maximum (`KNIT` wide) rather than a hard one, so the waterline
+turns round without a corner. Each run-up also starts at the speed its bore
+arrives with, and the bore's foam keeps going up the sand with it, fading as it
+goes, so the foam never stops, disappears and then rushes on. Ten smaller swells per loop come in between them and
 die out in the surf without reaching the sand.
 
 Nothing appears out of nowhere. `swells()` follows every swell from its
@@ -130,7 +135,9 @@ loops without a seam.
 python3 -m unittest discover -s tests   # includes a Python/JS parity test if node is installed
 # the tests also check that swells grow from deep water towards the shore,
 # that each one is born with no height and never jumps between frames, and
-# that no open-water cell goes from calm to heavy foam from one frame to the next
+# that no open-water cell goes from calm to heavy foam from one frame to the next,
+# and that where one wave runs up over the last backwash the waterline never
+# changes speed suddenly (sampled at 240 fps) and the bore's foam never vanishes
 pip install -r requirements-dev.txt     # Pillow, only for previews
 python3 tools/render.py docs/screenshot.png --size 180x56 --font-size 11 --time 36.5
 python3 tools/render.py docs/waves.gif --size 90x28 --font-size 8 --fps 5 --start 27 --seconds 20

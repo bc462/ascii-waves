@@ -34,6 +34,7 @@ MINOR = 10                     # smaller swells per loop that never reach the sa
 CHOP = ((0.110, 0.10, 24, 0.10), (0.074, -0.16, 30, 0.07), (0.052, 0.30, 36, 0.05))
 DRY = 10.0                     # seconds for wet sand to dry out
 LINE_DRY = 12.0                # seconds for the high-water line to dry out
+KNIT = 0.015                   # blend width where one wave's swash meets the next
 SEED = 11                      # seed of the wave schedule
 
 DEEP = (24, 62, 68)
@@ -265,33 +266,74 @@ def _wobble(t):
     return out
 
 
-def drift(t, swell):
-    """Waterline per along-shore bin and whether the water there is rushing up.
+def _arrive(w):
+    """How fast a wave's bore is moving when it reaches the low-water mark."""
+    return (LOW - 0.015 - BREAK) * 0.7 / w.appr
 
-    Each wave rushes up fast and drains back slowly; where waves overlap the
-    one that reaches furthest wins, so a new wave rides over the last backwash.
+
+def _slope(w, p):
+    """Starting slope of the run-up easing for a bin whose reach is p."""
+    c = _arrive(w) * w.rush / p
+    return 3.0 if c > 3.0 else c
+
+
+def _rise(q, c):
+    """Run-up easing: leaves the low-water mark at slope c (the bore's own
+    speed), so the foam does not stop and then lurch up the sand, and
+    slows to a stop at the top of its reach."""
+    return q * (c + q * ((3.0 - 2.0 * c) + q * (c - 2.0)))
+
+
+def runup(w, dt, i):
+    """Wave w's run-up height in bin i, dt seconds after it reached the
+    low-water mark, and how much it is rushing (1) rather than draining (0).
+
+    The curve is defined a little before and after the wave's time on the
+    sand (below the mark, rising at the bore's speed, then sinking away) so
+    that it can be blended smoothly with the waves around it. None when the
+    wave plays no part.
+    """
+    p = w.peak[i]
+    if dt < 0:
+        h = _arrive(w) * dt
+        return (h, 1.0) if h > -2 * KNIT else None
+    if dt < w.rush:
+        return p * _rise(dt / w.rush, _slope(w, p)), 1.0
+    q = (dt - w.rush) / w.back
+    if q < 1.0:
+        return 0.5 * p * (1 + math.cos(math.pi * q)), 1.0 - _smooth(q / 0.2)
+    s = (dt - w.rush - w.back) / (0.25 * w.back)
+    return (-2 * KNIT * s * s, 0.0) if s < 1.0 else None
+
+
+def drift(t, swell):
+    """Waterline per along-shore bin and how much the water there is rushing up.
+
+    Each wave rushes up and drains back slowly. Where waves overlap they are
+    blended with a smooth maximum (width KNIT), so a new wave's swash meets
+    the last backwash, turns it round and carries on up without a corner.
     """
     sched = schedule(swell)
     run = [0.0] * 256
-    rushing = [False] * 256
+    rushing = [0.0] * 256
     for w in sched.waves:
         dt = sched.since(t, w)
-        if dt < 0 or dt >= w.rush + w.back:
+        if dt < -2 * KNIT / _arrive(w) or dt >= w.rush + 1.25 * w.back:
             continue
-        if dt < w.rush:
-            q = dt / w.rush
-            e = 1 - (1 - q) ** 2
-            up = True
-        else:
-            q = (dt - w.rush) / w.back
-            e = 0.5 * (1 + math.cos(math.pi * q))
-            up = False
-        peak = w.peak
         for i in range(256):
-            h = peak[i] * e
-            if h > run[i]:
-                run[i] = h
-                rushing[i] = up
+            hr = runup(w, dt, i)
+            if hr is None:
+                continue
+            h, up = hr
+            a = run[i]
+            m = 0.5 + 0.5 * (h - a) / KNIT
+            if m <= 0.0:
+                continue
+            if m >= 1.0:
+                run[i], rushing[i] = h, up
+            else:
+                run[i] = a + (h - a) * m + KNIT * m * (1 - m)
+                rushing[i] += (up - rushing[i]) * m
     wob = _wobble(t)
     edge = [LOW + run[i] + wob[i] for i in range(256)]
     return edge, rushing
@@ -361,7 +403,8 @@ def swells(t, sched):
     crest shortens and steepens, its slanted crest swings round to face the
     beach, and the patches where it stands up spread along the crest. Near
     BREAK it tips over, tallest stretches first, turning from a raised hump
-    into a line of foam (a bore) that runs in towards the low-water mark.
+    into a line of foam (a bore) that runs in towards the low-water mark,
+    then rides on up the sand with its wave's run-up and fades away.
     Returns a list of (pos, height, cap, bore, back, front): per bin the
     crest position, unbroken height, whitecap and breaking foam, then the
     widths of the crest's seaward and shoreward faces.
@@ -369,9 +412,16 @@ def swells(t, sched):
     out = []
     for w in sched.waves + sched.minor:
         dt = sched.since(t, w)
-        if dt >= 0 or dt < -(w.appr + w.travel):
+        if dt >= (w.rush if w.peak is not None else 0.0) or dt < -(w.appr + w.travel):
             continue
-        if dt < -w.appr:                                # crossing open water
+        lift = None
+        if dt >= 0:                                     # the bore runs on up the sand
+            q = dt / w.rush
+            lift = [p * _rise(q, _slope(w, p)) for p in w.peak]
+            fc = LOW - 0.015
+            turn = 0.0
+            fade = 1.0 - _smooth(q)
+        elif dt < -w.appr:                              # crossing open water
             k = (dt + w.appr + w.travel) / w.travel
             p = k * (1.15 - 0.15 * k)                   # a little faster in deep water
             fc = ORIGIN + (BREAK - ORIGIN) * p
@@ -404,7 +454,8 @@ def swells(t, sched):
             height.append(grow * up)
             cap.append(whiten * up)
             bore.append(w.size * brk * fade * (0.25 + 0.75 * st))
-            pos.append(fc + skew[i] + w.ang * (si - 0.5) * turn)
+            pos.append(fc + skew[i] + w.ang * (si - 0.5) * turn
+                       + (lift[i] if lift is not None else 0.0))
         out.append((pos, height, cap, bore, back, front))
     return out
 
@@ -435,8 +486,8 @@ def sea(t, edge, v, foam, swell, grid, chars, rgb):
         d = u - edge[s] + 0.06 * (blot - 0.5) + 0.025 * (lace - 0.5)
         if d > 0.0:
             # just-exposed sand glistens as the backwash pulls away
-            if not rushing and d < 0.03:
-                g = 1.0 - d / 0.03
+            if rushing < 1.0 and d < 0.03:
+                g = (1.0 - d / 0.03) * (1.0 - rushing)
                 r0, g0, b0 = rgb[i]
                 rgb[i] = (r0 + 45 * g, g0 + 50 * g, b0 + 50 * g)
             continue
@@ -466,7 +517,7 @@ def sea(t, edge, v, foam, swell, grid, chars, rgb):
         patch = (blot - 0.5) / 0.35
         patch = 0.0 if patch < 0 else (1.0 if patch > 1 else patch)
         energy = 0.5 * patch * zone
-        energy += 1.2 * math.exp(-dist / (0.12 if rushing else 0.07))
+        energy += 1.2 * math.exp(-dist / (0.07 + 0.05 * rushing))
 
         # the swells: a raised, brighter hump while unbroken, foam once broken
         for pos, height, cap, bore, back, front in trains:
