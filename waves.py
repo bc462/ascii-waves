@@ -17,23 +17,28 @@ import signal
 import sys
 import time
 
-SECONDS = 30.0                 # length of one seamless loop
-SWELL = (3, 0.07)              # (sets of waves per loop, run-up height)
+SECONDS = 60.0                 # length of one seamless loop
+SWELL = (8, 0.075)             # (waves per loop, mean run-up up the beach)
 FOAM = " .:~+ox0O8@"           # foam density ramp, thin -> thick
 SAND = ".,:;:+x"               # sand texture ramp
 BG = (5, 9, 11)                # background colour
 
-EDGE = 0.60                    # mean waterline position across the screen
+LOW = 0.565                    # low-water mark across the screen
 BREAK = 0.30                   # where the swell starts to break
 TEX = 256                      # side of the periodic noise textures
 ZOOM = 2                       # texels per cell: higher = zoomed further out
-WAVELENGTH = 0.22              # spacing of the swell lines offshore
+WAVELENGTH = 0.15              # spacing of the small background swell offshore
+RIPPLES = 24                   # background swell crests per loop
+SWELL_SPEED = 0.045            # how fast a wave's crest crosses open water
+DRY = 10.0                     # seconds for wet sand to dry out
+LINE_DRY = 12.0                # seconds for the high-water line to dry out
+SEED = 11                      # seed of the wave schedule
 
 DEEP = (24, 62, 68)
 TEAL = (70, 140, 136)
 WHITE = (232, 244, 240)
 SAND_DRY = (104, 70, 46)
-SAND_WET = (52, 36, 28)
+SAND_WET = (52, 41, 39)
 SPECK = (236, 140, 62)
 
 
@@ -132,53 +137,156 @@ def _sand_cell(x, y):
 
 
 # --------------------------------------------------------------------------
+# the wave schedule
+
+
+class Wave:
+    """One wave of the loop; every number comes from a seeded PRNG."""
+    __slots__ = ("start", "size", "rush", "back", "appr", "peak", "skew")
+
+
+class Schedule:
+    def __init__(self, swell, seconds):
+        sets, amp = swell
+        # squeeze timings so a short loop still fits every wave's life
+        self.f = f = min(1.0, seconds / 40.0, seconds / sets / 7.5)
+        self.pre = 20.0 * f
+        self.seconds = seconds
+        rand = _mulberry32(SEED)
+        gaps = [0.6 + 0.8 * rand() for _ in range(sets)]
+        total = 0.0
+        for g in gaps:                 # plain loop: same rounding as waves.js
+            total += g
+        self.waves = []
+        acc = 0.0
+        for k in range(sets):
+            w = Wave()
+            w.start = seconds * acc / total
+            acc += gaps[k]
+            # waves come in sets: an envelope swells and fades over the loop
+            env = 1.0 + 0.3 * math.sin(2 * math.pi * 2 * w.start / seconds + 0.6)
+            w.size = (0.6 + 0.7 * rand()) * env
+            w.rush = (1.6 + 0.9 * rand()) * f
+            w.back = (5.0 + 2.5 * rand()) * f
+            w.appr = (5.0 + 1.5 * rand()) * f
+            cyc = 0.5 + 1.2 * rand()
+            ph = 2 * math.pi * rand()
+            shp = 0.15 + 0.2 * rand()
+            bph = 2 * math.pi * rand()
+            reach = amp * w.size
+            w.peak = [reach * (1 + shp * math.sin(2 * math.pi * cyc * i / 255 + ph))
+                      for i in range(256)]
+            w.skew = [0.025 * math.sin(2 * math.pi * 1.3 * i / 255 + bph)
+                      for i in range(256)]
+            self.waves.append(w)
+
+    def since(self, t, w):
+        """Seconds since wave w began its rush (negative while it approaches)."""
+        return (t - w.start + self.pre) % self.seconds - self.pre
+
+
+_SCHEDULES = {}
+
+
+def schedule(swell):
+    key = (swell, SECONDS)
+    if key not in _SCHEDULES:
+        _SCHEDULES[key] = Schedule(swell, SECONDS)
+    return _SCHEDULES[key]
+
+
+# --------------------------------------------------------------------------
 # the four pieces of a frame
 
 
-def drift(t, swell):
-    """Waterline position and velocity: a fast rush up, a slow backwash."""
-    sets, amp = swell
-    p = (t / SECONDS * sets) % 1.0
-    rush = 0.34
-    if p < rush:
-        q = p / rush
-        e = 1 - (1 - q) ** 2
-        de = 2 * (1 - q) / rush
-    else:
-        q = (p - rush) / (1 - rush)
-        e = 0.5 * (1 + math.cos(math.pi * q))
-        de = -0.5 * math.pi * math.sin(math.pi * q) / (1 - rush)
-    edge = EDGE + amp * (e - 0.5)
-    v = amp * de * sets / SECONDS
-    return edge, v
-
-
-def _shoreline(t, edge):
-    """Waterline per along-shore bin: wobbles but loops with t."""
+def _wobble(t):
+    """Along-shore wobble of the waterline per bin; loops with t."""
     w = 2 * math.pi * t / SECONDS
-    line = []
+    out = []
     for i in range(256):
         s = i / 255
-        line.append(edge
-                    + 0.022 * math.sin(2 * math.pi * 3 * s + w)
-                    + 0.013 * math.sin(2 * math.pi * 7 * s - 2 * w + 1.3)
-                    + 0.020 * (BLOTCH[(i // 2) * 7 % TEX * TEX + i % TEX] - 0.5))
-    return line
+        out.append(0.022 * math.sin(2 * math.pi * 3 * s + w)
+                   + 0.013 * math.sin(2 * math.pi * 7 * s - 2 * w + 1.3)
+                   + 0.020 * (BLOTCH[(i // 2) * 7 % TEX * TEX + i % TEX] - 0.5))
+    return out
+
+
+def drift(t, swell):
+    """Waterline per along-shore bin and whether the water there is rushing up.
+
+    Each wave rushes up fast and drains back slowly; where waves overlap the
+    one that reaches furthest wins, so a new wave rides over the last backwash.
+    """
+    sched = schedule(swell)
+    run = [0.0] * 256
+    rushing = [False] * 256
+    for w in sched.waves:
+        dt = sched.since(t, w)
+        if dt < 0 or dt >= w.rush + w.back:
+            continue
+        if dt < w.rush:
+            q = dt / w.rush
+            e = 1 - (1 - q) ** 2
+            up = True
+        else:
+            q = (dt - w.rush) / w.back
+            e = 0.5 * (1 + math.cos(math.pi * q))
+            up = False
+        peak = w.peak
+        for i in range(256):
+            h = peak[i] * e
+            if h > run[i]:
+                run[i] = h
+                rushing[i] = up
+    wob = _wobble(t)
+    edge = [LOW + run[i] + wob[i] for i in range(256)]
+    return edge, rushing
 
 
 def beach(t, edge, grid):
-    """Sand characters and colours; wet sand darkens below the high-water mark."""
-    high = EDGE + SWELL[1] * 0.5 + 0.02
+    """Sand characters and colours; sand the water has left stays wet a while."""
+    sched = schedule(SWELL)
+    f = sched.f
+    dry, line_dry = DRY * f, LINE_DRY * f
+    recent = []
+    for w in sched.waves:
+        back = sched.since(t, w) - w.rush
+        if 0 <= back < w.back + max(dry, line_dry):
+            recent.append((w, back))
+    wob = _wobble(t)
+    slow = int(t / SECONDS * TEX)
     chars, rgb = [], []
-    for (u, _, _, _), (ch, speck, level) in zip(grid.cells, grid.sand):
-        wet = min(1.0, max(0.0, (high - u) / 0.07))
+    for (u, s, x, y), (ch, speck, level) in zip(grid.cells, grid.sand):
+        # height above the low-water mark, measured like the waterline in sea()
+        blot = BLOTCH[((y - slow) % TEX) * TEX + ((x - slow) % TEX)]
+        h = u + 0.06 * (blot - 0.5) - wob[s] - LOW
+        wet = min(1.0, max(0.0, (0.03 - h) / 0.06)) * 0.5   # always damp low down
+        mark = 0.0
+        for w, back in recent:
+            p = w.peak[s]
+            if h < p:
+                # when did this wave's backwash uncover the cell?
+                c = 2 * h / p - 1
+                c = -1.0 if c < -1 else c
+                age = back - w.back * math.acos(c) / math.pi
+                if age < dry:
+                    a = 0.0 if age < 0 else age / dry
+                    k = 1 - a * a * (3 - 2 * a)
+                    if k > wet:
+                        wet = k
+            z = (h - p + 0.004) / 0.012
+            if z * z < 9 and back < line_dry:
+                k = math.exp(-z * z) * (1 - back / line_dry) ** 2
+                if k > mark:
+                    mark = k
         if speck:
-            k = 1.0 - 0.45 * wet
+            k = (1.0 - 0.6 * wet) * (1.0 - 0.6 * mark)
             col = (SPECK[0] * k, SPECK[1] * k, SPECK[2] * k)
         else:
-            base = [d + (w - d) * wet for d, w in zip(SAND_DRY, SAND_WET)]
-            k = 0.35 + 0.8 * level
-            col = (base[0] * k, base[1] * k, base[2] * k)
+            k = (0.35 + 0.8 * level) * (1.0 - 0.6 * mark)
+            col = ((SAND_DRY[0] + (SAND_WET[0] - SAND_DRY[0]) * wet) * k,
+                   (SAND_DRY[1] + (SAND_WET[1] - SAND_DRY[1]) * wet) * k,
+                   (SAND_DRY[2] + (SAND_WET[2] - SAND_DRY[2]) * wet) * k)
         chars.append(ch)
         rgb.append(col)
     return chars, rgb
@@ -186,17 +294,22 @@ def beach(t, edge, grid):
 
 def sea(t, edge, v, foam, swell, grid, chars, rgb):
     """Paint water and foam over the beach wherever the sea currently is."""
-    sets, amp = swell
-    p = (t / SECONDS * sets) % 1.0
-    line = _shoreline(t, edge)
-    low = EDGE - amp * 0.5
-
-    # incoming bore: breaks at BREAK halfway through the set, meets the
-    # backwash at the low-water mark just as the next rush begins
-    bore = None
-    if p >= 0.45:
-        k = (p - 0.45) / 0.55
-        bore = BREAK + (low - 0.015 - BREAK) * k ** 0.85
+    sched = schedule(swell)
+    # each wave crosses open water as a swell line, then breaks into a bore
+    # that runs in to the low-water mark just as its rush begins
+    crests, bores = [], []
+    for w in sched.waves:
+        dt = sched.since(t, w)
+        if dt >= 0:
+            continue
+        if dt >= -w.appr:
+            k = (dt + w.appr) / w.appr
+            pos = BREAK + (LOW - 0.015 - BREAK) * k ** 0.85
+            bores.append((pos, w.size, w.skew))
+        else:
+            pos = BREAK - (-w.appr - dt) * SWELL_SPEED / sched.f
+        if -0.2 < pos < BREAK + 0.1:
+            crests.append((pos, w.size))
 
     # noise drifts shoreward; offsets wrap the texture a whole number of
     # times per loop so the animation is seamless
@@ -204,15 +317,14 @@ def sea(t, edge, v, foam, swell, grid, chars, rgb):
     flow = int(loop * TEX * 3)
     slow = int(loop * TEX * 1)
     side = int(loop * TEX * 1)
-    rushing = v > 0
     top = len(foam) - 1
-    swell_phase = p
 
     for i, (u, s, x, y) in enumerate(grid.cells):
         lace = LACE[((y - flow) % TEX) * TEX + ((x - flow + side) % TEX)]
         blot = BLOTCH[((y - slow) % TEX) * TEX + ((x - slow) % TEX)]
+        rushing = v[s]
         # ragged waterline: the noise eats into the straight edge
-        d = u - line[s] + 0.06 * (blot - 0.5) + 0.025 * (lace - 0.5)
+        d = u - edge[s] + 0.06 * (blot - 0.5) + 0.025 * (lace - 0.5)
         if d > 0.0:
             # just-exposed sand glistens as the backwash pulls away
             if not rushing and d < 0.03:
@@ -225,9 +337,15 @@ def sea(t, edge, v, foam, swell, grid, chars, rgb):
         n = 0.5 + 2.0 * (lace - 0.5) + 0.35 * grain     # sharpened lace
         n = 0.0 if n < 0 else (1.0 if n > 1 else n)
         if u < BREAK:
-            # open water: ripples plus unbroken swell lines rolling shoreward
-            ph = (u - BREAK + 0.03 * (blot - 0.5)) / WAVELENGTH - swell_phase
-            crest = (0.5 + 0.5 * math.cos(2 * math.pi * ph)) ** 2
+            # open water: a faint background swell plus each wave's crest line
+            uu = u + 0.03 * (blot - 0.5)
+            crest = 0.35 * (0.5 + 0.5 * math.cos(2 * math.pi * ((uu - BREAK) / WAVELENGTH
+                                                                - loop * RIPPLES))) ** 2
+            for pos, size in crests:
+                z = (uu - pos) / 0.05
+                c = size * math.exp(-z * z)
+                if c > crest:
+                    crest = c
             steep = u / BREAK
             energy = (0.1 + 0.6 * steep * steep) * crest * (0.4 + blot)
         else:
@@ -239,10 +357,11 @@ def sea(t, edge, v, foam, swell, grid, chars, rgb):
             energy = 0.75 * patch * zone
             # swash: thick white foam riding the waterline
             energy += 1.2 * math.exp(-dist / (0.12 if rushing else 0.07))
-            if bore is not None:
-                b = bore + 0.04 * (blot - 0.5) - u
+            for pos, size, skew in bores:
+                b = pos + skew[s] + 0.04 * (blot - 0.5) - u
                 if b > -0.02:
-                    energy += 1.0 * math.exp(-abs(b) / 0.03) + 0.35 * math.exp(-max(b, 0) / 0.12)
+                    energy += size * (1.0 * math.exp(-abs(b) / 0.03)
+                                      + 0.35 * math.exp(-max(b, 0) / 0.12))
         # foam breaks up into lace: more energy, more of the lace survives
         if energy > 1.3:
             energy = 1.3

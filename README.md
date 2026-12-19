@@ -1,8 +1,9 @@
 # ascii-waves
 
-An animated ASCII ocean seen from above: long, slow swells roll in, break into
-foam and wash up a sandy beach every ten seconds or so, in your terminal
-(truecolor ANSI) or in a browser.
+An animated ASCII ocean seen from above: slow swells of every size roll in,
+break into foam and wash up a sandy beach, each reaching its own distance up
+the sand, and the sand they leave behind stays dark and wet for a few seconds
+before it dries. Runs in your terminal (truecolor ANSI) or in a browser.
 
 ![screenshot](docs/screenshot.png)
 
@@ -28,8 +29,8 @@ Options:
 | flag | default | meaning |
 | --- | --- | --- |
 | `--fps N` | 24 | frames per second |
-| `--seconds S` | 30 | length of one seamless loop |
-| `--sets N` | 3 | waves per loop (default: one every 10 s) |
+| `--seconds S` | 60 | length of one seamless loop |
+| `--sets N` | 8 | waves per loop (default: one every 7.5 s on average) |
 | `--zoom N` | 2 | scene scale; higher shows a wider view with finer foam |
 | `--speed X` | 1.0 | time multiplier |
 | `--start S` | 0 | start time |
@@ -48,7 +49,7 @@ Options:
 `web/` holds a dependency-free port (`index.html` + `waves.js`) that draws the
 identical frames on a canvas sized to the window, using 8 px characters so a
 wide stretch of coast fits on screen. Click or press Space to pause.
-URL options: `?t=9&still` freezes a given moment, `?font=10` changes the
+URL options: `?t=36.5&still` freezes a given moment, `?font=10` changes the
 character size, `?zoom=3` zooms the scene out further.
 
 ```sh
@@ -64,22 +65,38 @@ FOAM = " .:~+ox0O8@"
 
 def waves(t, grid):
     t %= SECONDS
-    edge, v = drift(t, SWELL)           # waterline: fast rush up, slow backwash
-    chars, rgb = beach(t, edge, grid)   # sand texture, wet below the high-water mark
+    edge, v = drift(t, SWELL)           # waterline: each wave rushes up, drains back
+    chars, rgb = beach(t, edge, grid)   # sand texture, darkened where water just left
     surf = sea(t, edge, v, FOAM, SWELL, grid, chars, rgb)  # water + foam on top
 ```
+
+Each loop holds `--sets` waves drawn from a seeded PRNG (the same one in both
+versions), so every wave has its own size, arrival time, rush and backwash
+speed, approach speed and reach up the beach, and its reach varies along the
+shore. Waves overlap: a new one rides up over the last one's backwash, and
+big waves come in sets. Each wave starts as a swell line crossing open water,
+breaks into a bore that runs in, then rushes up the sand and drains back.
+
+Wet sand needs no saved state: for every patch of sand, `beach()` works out
+when each recent wave's backwash uncovered it and darkens the sand to a cooler
+brown that fades back to dry over `DRY` seconds. The highest reach of each wave
+also leaves a darker high-water line that dries over `LINE_DRY` seconds.
 
 Foam density is a mix of the swash at the waterline, an incoming bore and
 drifting foam patches, broken up by periodic value noise and mapped onto the
 `FOAM` ramp from deep teal to white. Every moving part (swell phase, noise
-drift, shoreline wobble) repeats a whole number of times per loop, so the
-animation loops without a seam.
+drift, shoreline wobble) repeats a whole number of times per loop, and every
+wave's timing is taken modulo the loop length, so the animation loops without a
+seam.
 
 ## Development
 
 ```sh
 python3 -m unittest discover -s tests   # includes a Python/JS parity test if node is installed
 pip install -r requirements-dev.txt     # Pillow, only for previews
-python3 tools/render.py docs/screenshot.png --size 180x56 --font-size 11 --time 9
-python3 tools/render.py docs/waves.gif --size 90x28 --font-size 8 --fps 4
+python3 tools/render.py docs/screenshot.png --size 180x56 --font-size 11 --time 36.5
+python3 tools/render.py docs/waves.gif --size 90x28 --font-size 8 --fps 5 --start 27 --seconds 20
+# web screenshot: serve web/ on port 8000 as above, then
+chrome --headless=new --window-size=1280,800 --virtual-time-budget=3000 \
+  --screenshot=docs/web-screenshot.png 'http://localhost:8000/?t=36.5&still'
 ```

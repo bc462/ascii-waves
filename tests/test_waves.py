@@ -25,7 +25,7 @@ class WavesTest(unittest.TestCase):
 
     def test_loop_is_seamless(self):
         grid = waves.Grid(50, 16)
-        for t in (0.0, 3.3, 7.9):
+        for t in (0.0, 3.3, 7.9, 31.4, 59.95):
             ca, ra = waves.waves(t, grid)
             cb, rb = waves.waves(t + waves.SECONDS, grid)
             self.assertEqual(ca, cb)
@@ -34,10 +34,64 @@ class WavesTest(unittest.TestCase):
                     self.assertAlmostEqual(p, q, places=6)
 
     def test_calm_defaults(self):
-        # one wave set every 10 s, long swell lines, zoomed-out scene
-        self.assertEqual(waves.SECONDS / waves.SWELL[0], 10.0)
-        self.assertGreaterEqual(waves.WAVELENGTH, 0.2)
+        # a wave every 7.5 s on average over a 60 s loop, zoomed-out scene
+        self.assertEqual(waves.SECONDS, 60.0)
+        self.assertEqual(waves.SECONDS / waves.SWELL[0], 7.5)
         self.assertEqual(waves.ZOOM, 2)
+        sched = waves.schedule(waves.SWELL)
+        starts = [w.start for w in sched.waves]
+        gaps = [b - a for a, b in zip(starts, starts[1:] + [starts[0] + waves.SECONDS])]
+        self.assertGreater(min(gaps), 4.0)        # never frantic
+        self.assertTrue(all(w.rush < w.back for w in sched.waves))   # slow backwash
+
+    def test_waves_vary(self):
+        sched = waves.schedule(waves.SWELL)
+        starts = [w.start for w in sched.waves]
+        gaps = [b - a for a, b in zip(starts, starts[1:] + [starts[0] + waves.SECONDS])]
+        reach = [max(w.peak) for w in sched.waves]
+        self.assertGreater(max(gaps) - min(gaps), 2.0)          # uneven timing
+        self.assertGreater(max(reach) / min(reach), 1.6)        # big and small waves
+        for attr in ("rush", "back", "appr"):
+            vals = [getattr(w, attr) for w in sched.waves]
+            self.assertGreater(max(vals) - min(vals), 0.3, attr)
+        # each wave reaches further up the beach at some points than others
+        for w in sched.waves:
+            self.assertGreater(max(w.peak) / min(w.peak), 1.2)
+
+    def test_schedule_is_deterministic(self):
+        a = waves.Schedule(waves.SWELL, waves.SECONDS)
+        b = waves.Schedule(waves.SWELL, waves.SECONDS)
+        self.assertEqual([(w.start, w.size, w.peak) for w in a.waves],
+                         [(w.start, w.size, w.peak) for w in b.waves])
+
+    def test_wet_sand_dries(self):
+        # the biggest wave: sand it uncovered is darker than dry sand, and
+        # dries back to the dry colour a while after it has gone
+        sched = waves.schedule(waves.SWELL)
+        w = max(sched.waves, key=lambda w: max(w.peak))
+        grid = waves.Grid(80, 26)
+        peak = w.start + w.rush
+        _, wet = waves.beach(peak + 3.0, None, grid)      # backwash under way
+        later = peak + w.back + waves.DRY + 0.5
+        _, dried = waves.beach(later, None, grid)
+        saved = sched.waves
+        try:                                              # a beach no wave has touched
+            sched.waves = []
+            _, dry = waves.beach(peak + 3.0, None, grid)
+            sched.waves = [o for o in saved if o is not w]
+            _, without_w = waves.beach(later, None, grid)
+        finally:
+            sched.waves = saved
+        lum = lambda c: sum(c)
+        edge, _ = waves.drift(peak + 3.0, waves.SWELL)
+        darker = 0
+        for i, (u, s, _x, _y) in enumerate(grid.cells):
+            if edge[s] + 0.01 < u < waves.LOW + w.peak[s] - 0.02:   # uncovered sand
+                self.assertLessEqual(lum(wet[i]), lum(dry[i]) + 1e-9)
+                darker += lum(wet[i]) < 0.85 * lum(dry[i])
+        self.assertGreater(darker, 20)
+        # once it has dried, this wave has left no trace on the sand
+        self.assertEqual(dried, without_w)
 
     def test_zoom_scales_texture_coordinates(self):
         near, far = waves.Grid(10, 4, 1), waves.Grid(10, 4, 2)
@@ -70,7 +124,7 @@ class WavesTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_web_port_matches_python(self):
-        for t, zoom in ((0.0, 2), (2.5, 2), (9.1, 2), (21.7, 1), (14.2, 3)):
+        for t, zoom in ((0.0, 2), (2.5, 2), (9.1, 2), (21.7, 1), (14.2, 3), (36.0, 2), (59.9, 2)):
             js = json.loads(subprocess.run(
                 ["node", os.path.join(ROOT, "tests", "frame.mjs"), "70", "22", str(t), str(zoom)],
                 capture_output=True, text=True, check=True).stdout)

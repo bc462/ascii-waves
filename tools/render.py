@@ -6,6 +6,7 @@ Needs Pillow:  pip install -r requirements-dev.txt
 
     python3 tools/render.py shot.png --size 160x50 --time 3
     python3 tools/render.py loop.gif --size 120x40 --fps 12
+    python3 tools/render.py clip.gif --start 28 --seconds 18   # part of the loop
 """
 
 import argparse
@@ -50,6 +51,9 @@ def main():
     ap.add_argument("--size", type=waves._size, default=(160, 50))
     ap.add_argument("--time", type=float, default=3.0, help="PNG: time of the frame")
     ap.add_argument("--fps", type=float, default=12, help="GIF: frames per second")
+    ap.add_argument("--start", type=float, default=0.0, help="GIF: first frame time")
+    ap.add_argument("--seconds", type=float, default=None,
+                    help="GIF: length of the clip (default: the whole loop)")
     ap.add_argument("--font-size", type=int, default=12)
     args = ap.parse_args()
 
@@ -59,8 +63,8 @@ def main():
     grid = waves.Grid(*args.size)
 
     if args.out.lower().endswith(".gif"):
-        n = int(waves.SECONDS * args.fps)
-        frames = [render(i / args.fps, grid, font, cw, ch) for i in range(n)]
+        n = int((args.seconds or waves.SECONDS) * args.fps)
+        frames = [render(args.start + i / args.fps, grid, font, cw, ch) for i in range(n)]
         frames = [f.quantize(colors=64, method=Image.Quantize.MEDIANCUT) for f in frames]
         frames[0].save(args.out, save_all=True, append_images=frames[1:],
                        duration=round(1000 / args.fps), loop=0, optimize=True)
