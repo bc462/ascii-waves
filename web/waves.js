@@ -109,12 +109,14 @@ function grainAt(x, y) {
 
 // ---------------------------------------------------------------- geometry
 
-// tall: lay the scene out for a portrait screen. The beach is downhill
+// tall (opt-in, ?layout=tall): turn the scene for a portrait screen. The beach is downhill
 // instead of to the right, so the shoreline runs across the screen (about 30
 // degrees off horizontal on a phone) and sea, surf and sand each get a band
 // of the height (shifted seaward a little so open sea doesn't fill half the
 // screen). The default (wide) layout is the same as waves.py.
-function makeGrid(cols, rows, zoom = ZOOM, tall = false) {
+// shore: slide the wide layout's shoreline seaward (up and left) by this
+// share of the scene, so a narrow portrait screen gets a wider beach.
+function makeGrid(cols, rows, zoom = ZOOM, tall = false, shore = 0) {
   const n = cols * rows;
   const grid = {
     cols, rows,
@@ -129,7 +131,7 @@ function makeGrid(cols, rows, zoom = ZOOM, tall = false) {
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++, i++) {
       const xn = tall ? r / ys : c / xs, yn = tall ? c / xs : r / ys;
-      const raw = tall ? 0.04 + 0.76 * xn + 0.24 * yn : 0.56 * xn + 0.44 * yn;
+      const raw = tall ? 0.04 + 0.76 * xn + 0.24 * yn : 0.56 * xn + 0.44 * yn + shore;
       grid.u[i] = LOW + (raw - LOW) * scale;
       grid.s[i] = Math.floor((xn - yn + 1.0) * 127.5);
       const nx = c * zoom, ny = r * 2 * zoom;
@@ -376,20 +378,23 @@ function waves(t, grid, chars, rgb) {
 
 // ---------------------------------------------------------------- layout
 
-// Character size, zoom and orientation for a w x h CSS-pixel window.
-// Phones (short side under 600 px) get bigger characters so they read as
-// characters, and zoom 3 (still further out than the old default of 2) so
-// the surf keeps some size on the smaller grid; portrait windows get the
-// tall layout. ?font=, ?zoom= and
-// ?layout=wide|tall override the choices.
+// Character size, zoom, orientation and shoreline shift for a w x h
+// CSS-pixel window. Phones (short side under 600 px) get smaller characters
+// so more of the scene fits; in portrait the shoreline also slides seaward so
+// the beach takes a fair share of the narrow screen instead of a strip down
+// the right edge. Everything keeps the desktop orientation (diagonal
+// shoreline). ?font= and ?zoom= override; ?layout=tall opts into the turned
+// portrait layout and ?layout=wide forces the plain desktop geometry.
+const PHONE_FONT = 5, PHONE_ZOOM = 4, PHONE_SHORE = 0.10;
 function chooseLayout(w, h, q) {
   const small = Math.min(w, h) < 600;
   const num = (k) => { const v = parseInt(q.get(k) || "", 10); return v > 0 ? v : 0; };
   const forced = q.get("layout");
   return {
-    font: Math.max(4, num("font") || (small ? 11 : 7)),
-    zoom: Math.max(1, num("zoom") || (small ? 3 : 4)),
-    tall: forced === "tall" ? true : forced === "wide" ? false : h > w,
+    font: Math.max(4, num("font") || (small ? PHONE_FONT : 7)),
+    zoom: Math.max(1, num("zoom") || (small ? PHONE_ZOOM : 4)),
+    tall: forced === "tall",
+    shore: small && h > w && !forced ? PHONE_SHORE : 0,
   };
 }
 
@@ -414,7 +419,7 @@ function resize() {
   cw = ctx.measureText("M").width;
   ch = Math.round(lay.font * 1.2);
   const cols = Math.max(1, Math.ceil(w / cw)), rows = Math.max(1, Math.ceil(h / ch));
-  grid = makeGrid(cols, rows, lay.zoom, lay.tall);
+  grid = makeGrid(cols, rows, lay.zoom, lay.tall, lay.shore);
   chars = new Array(cols * rows);
   rgb = new Float64Array(cols * rows * 3);
 }

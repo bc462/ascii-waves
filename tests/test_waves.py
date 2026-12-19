@@ -174,19 +174,24 @@ class WavesTest(unittest.TestCase):
         out = json.loads(subprocess.run(
             ["node", os.path.join(ROOT, "tests", "layout.mjs")],
             capture_output=True, text=True, check=True).stdout)
-        self.assertEqual(out["desktop"], {"font": 7, "zoom": 4, "tall": False})
-        self.assertEqual(out["phone"], {"font": 11, "zoom": 3, "tall": True})
-        self.assertEqual(out["phoneLandscape"], {"font": 11, "zoom": 3, "tall": False})
-        self.assertEqual(out["overrides"], {"font": 8, "zoom": 5, "tall": False})
-        self.assertEqual(out["forcedTall"], {"font": 7, "zoom": 4, "tall": True})
+        self.assertEqual(out["desktop"], {"font": 7, "zoom": 4, "tall": False, "shore": 0})
+        # phones keep the desktop orientation with smaller characters; portrait
+        # slides the shoreline seaward so the beach gets a bigger share
+        self.assertEqual(out["phone"], {"font": 5, "zoom": 4, "tall": False, "shore": 0.1})
+        self.assertEqual(out["phoneLandscape"], {"font": 5, "zoom": 4, "tall": False, "shore": 0})
+        self.assertEqual(out["overrides"], {"font": 8, "zoom": 5, "tall": False, "shore": 0})
+        self.assertEqual(out["forcedTall"], {"font": 7, "zoom": 4, "tall": True, "shore": 0})
         self.assertEqual(out["junk"], out["phone"])
-        # portrait phone: sea, surf and sand each get a fair share of the screen
+        now, old = out["phoneBands"], out["oldPhoneBands"]
+        self.assertGreater(now["sand"], old["sand"] + 0.1)
+        self.assertLess(now["sea"], old["sea"])
         for band in ("sea", "surf", "sand"):
-            self.assertGreater(out["phoneBands"][band], 0.2, band)
-            self.assertLess(out["phoneBands"][band], 0.5, band)
-        # and the shoreline runs across the screen: sea along the top, sand along the bottom
-        self.assertTrue(out["phoneBands"]["topSea"] and out["phoneBands"]["bottomSand"])
-        self.assertFalse(out["wideOnPhone"]["topSea"] and out["wideOnPhone"]["bottomSand"])
+            self.assertGreater(now[band], 0.15, band)
+        self.assertLess(now["sand"], 0.6)
+        # still the diagonal shoreline: not sea along the whole top and sand
+        # along the whole bottom like the opt-in tall layout
+        self.assertFalse(now["topSea"] and now["bottomSand"])
+        self.assertTrue(out["tallBands"]["topSea"] and out["tallBands"]["bottomSand"])
 
 
 if __name__ == "__main__":
