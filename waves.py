@@ -26,7 +26,8 @@ BG = (5, 9, 11)                # background colour
 LOW = 0.565                    # low-water mark across the screen
 BREAK = 0.30                   # where the swell starts to break
 TEX = 256                      # side of the periodic noise textures
-ZOOM = 2                       # texels per cell: higher = zoomed further out
+TEX2 = 352                     # side of the second set; lcm(256, 352) = 2816
+ZOOM = 4                       # scene scale: higher = zoomed further out
 WAVELENGTH = 0.15              # spacing of the small background swell offshore
 RIPPLES = 24                   # background swell crests per loop
 SWELL_SPEED = 0.045            # how fast a wave's crest crosses open water
@@ -97,7 +98,24 @@ class _Rng:
 _RNG = _Rng(7)
 LACE = _fbm(_RNG, TEX, (8, 4), 0.7)     # fine foam lace
 BLOTCH = _fbm(_RNG, TEX, (32, 16))      # big foam patches
-GRAIN = [_RNG.random() for _ in range(TEX * TEX)]
+# a second pair with a different period: each texture repeats every 256 or
+# 352 texels, but their mix only every 2816, so a wide view never shows tiles
+_RNG2 = _Rng(13)
+LACE2 = _fbm(_RNG2, TEX2, (8, 4), 0.7)
+BLOTCH2 = _fbm(_RNG2, TEX2, (32, 16))
+
+
+def _mix(a, b):
+    """Blend two noise samples, keeping the spread of a single one."""
+    v = 0.5 + (a + b - 1.0) * 0.7071
+    return 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+
+
+def _grain(x, y):
+    """Per-texel white noise from an integer hash: never repeats."""
+    h = (x * 374761393 + y * 668265263) & 0xFFFFFFFF
+    h = ((h ^ (h >> 13)) * 1274126177) & 0xFFFFFFFF
+    return ((h ^ (h >> 16)) & 0xFFFFFFFF) / 4294967296.0
 
 
 # --------------------------------------------------------------------------
@@ -110,6 +128,7 @@ class Grid:
     def __init__(self, cols, rows, zoom=None):
         self.cols, self.rows = cols, rows
         zoom = ZOOM if zoom is None else zoom
+        scale = zoom / 2.0                              # zoom 2 = the original framing
         cells = []
         xs = max(cols - 1, 1)
         ys = max(rows - 1, 1)
@@ -117,17 +136,18 @@ class Grid:
             for c in range(cols):
                 xn, yn = c / xs, r / ys
                 u = 0.56 * xn + 0.44 * yn               # 0 = open sea, 1 = dunes
+                u = LOW + (u - LOW) * scale             # zoom out about the shore
                 s = int((xn - yn + 1.0) * 127.5)        # along-shore bin 0..255
                 nx = c * zoom
                 ny = r * 2 * zoom                       # cells are ~2:1 tall
                 cells.append((u, s, nx, ny))
         self.cells = cells
-        self.sand = [_sand_cell(c, ny) for (_, _, c, ny) in cells]
+        self.grain = [_grain(x, y) for (_, _, x, y) in cells]
+        self.sand = [_sand_cell(x, y, g) for (_, _, x, y), g in zip(cells, self.grain)]
 
 
-def _sand_cell(x, y):
-    g = GRAIN[(y % TEX) * TEX + (x % TEX)]
-    b = BLOTCH[((y * 3) % TEX) * TEX + ((x * 3) % TEX)]
+def _sand_cell(x, y, g):
+    b = _mix(LACE[(y % TEX) * TEX + (x % TEX)], LACE2[(y % TEX2) * TEX2 + (x % TEX2)])
     speck = g > 0.93
     level = 0.15 + 0.6 * b + 0.25 * g
     ch = SAND[min(len(SAND) - 1, int(level * len(SAND)))]
@@ -255,10 +275,12 @@ def beach(t, edge, grid):
             recent.append((w, back))
     wob = _wobble(t)
     slow = int(t / SECONDS * TEX)
+    slow2 = int(t / SECONDS * TEX2)
     chars, rgb = [], []
     for (u, s, x, y), (ch, speck, level) in zip(grid.cells, grid.sand):
         # height above the low-water mark, measured like the waterline in sea()
-        blot = BLOTCH[((y - slow) % TEX) * TEX + ((x - slow) % TEX)]
+        blot = _mix(BLOTCH[((y - slow) % TEX) * TEX + ((x - slow) % TEX)],
+                    BLOTCH2[((y - slow2) % TEX2) * TEX2 + ((x - slow2) % TEX2)])
         h = u + 0.06 * (blot - 0.5) - wob[s] - LOW
         wet = min(1.0, max(0.0, (0.03 - h) / 0.06)) * 0.5   # always damp low down
         mark = 0.0
@@ -317,11 +339,16 @@ def sea(t, edge, v, foam, swell, grid, chars, rgb):
     flow = int(loop * TEX * 3)
     slow = int(loop * TEX * 1)
     side = int(loop * TEX * 1)
+    flow2 = int(loop * TEX2 * 3)
+    slow2 = int(loop * TEX2 * 1)
+    side2 = int(loop * TEX2 * 1)
     top = len(foam) - 1
 
     for i, (u, s, x, y) in enumerate(grid.cells):
-        lace = LACE[((y - flow) % TEX) * TEX + ((x - flow + side) % TEX)]
-        blot = BLOTCH[((y - slow) % TEX) * TEX + ((x - slow) % TEX)]
+        lace = _mix(LACE[((y - flow) % TEX) * TEX + ((x - flow + side) % TEX)],
+                    LACE2[((y - flow2) % TEX2) * TEX2 + ((x - flow2 + side2) % TEX2)])
+        blot = _mix(BLOTCH[((y - slow) % TEX) * TEX + ((x - slow) % TEX)],
+                    BLOTCH2[((y - slow2) % TEX2) * TEX2 + ((x - slow2) % TEX2)])
         rushing = v[s]
         # ragged waterline: the noise eats into the straight edge
         d = u - edge[s] + 0.06 * (blot - 0.5) + 0.025 * (lace - 0.5)
@@ -333,7 +360,7 @@ def sea(t, edge, v, foam, swell, grid, chars, rgb):
                 rgb[i] = (r0 + 45 * g, g0 + 50 * g, b0 + 50 * g)
             continue
 
-        grain = GRAIN[(y % TEX) * TEX + (x % TEX)] - 0.5
+        grain = grid.grain[i] - 0.5
         n = 0.5 + 2.0 * (lace - 0.5) + 0.35 * grain     # sharpened lace
         n = 0.0 if n < 0 else (1.0 if n > 1 else n)
         if u < BREAK:
@@ -346,7 +373,7 @@ def sea(t, edge, v, foam, swell, grid, chars, rgb):
                 c = size * math.exp(-z * z)
                 if c > crest:
                     crest = c
-            steep = u / BREAK
+            steep = u / BREAK if u > 0.0 else 0.0     # flat far out to sea
             energy = (0.1 + 0.6 * steep * steep) * crest * (0.4 + blot)
         else:
             dist = -d                                   # distance to waterline

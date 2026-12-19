@@ -37,7 +37,7 @@ class WavesTest(unittest.TestCase):
         # a wave every 7.5 s on average over a 60 s loop, zoomed-out scene
         self.assertEqual(waves.SECONDS, 60.0)
         self.assertEqual(waves.SECONDS / waves.SWELL[0], 7.5)
-        self.assertEqual(waves.ZOOM, 2)
+        self.assertEqual(waves.ZOOM, 4)
         sched = waves.schedule(waves.SWELL)
         starts = [w.start for w in sched.waves]
         gaps = [b - a for a, b in zip(starts, starts[1:] + [starts[0] + waves.SECONDS])]
@@ -69,7 +69,7 @@ class WavesTest(unittest.TestCase):
         # dries back to the dry colour a while after it has gone
         sched = waves.schedule(waves.SWELL)
         w = max(sched.waves, key=lambda w: max(w.peak))
-        grid = waves.Grid(80, 26)
+        grid = waves.Grid(120, 40)
         peak = w.start + w.rush
         _, wet = waves.beach(peak + 3.0, None, grid)      # backwash under way
         later = peak + w.back + waves.DRY + 0.5
@@ -93,11 +93,46 @@ class WavesTest(unittest.TestCase):
         # once it has dried, this wave has left no trace on the sand
         self.assertEqual(dried, without_w)
 
-    def test_zoom_scales_texture_coordinates(self):
-        near, far = waves.Grid(10, 4, 1), waves.Grid(10, 4, 2)
+    def test_zoom_scales_the_scene(self):
+        near, far = waves.Grid(10, 4, 2), waves.Grid(10, 4, 4)
         for (u1, s1, x1, y1), (u2, s2, x2, y2) in zip(near.cells, far.cells):
-            self.assertEqual((u1, s1), (u2, s2))      # same composition
+            self.assertEqual(s1, s2)                  # same stretch of shore
             self.assertEqual((x2, y2), (x1 * 2, y1 * 2))
+            # twice as far from the low-water mark: more sea and beach in view
+            self.assertAlmostEqual(u2 - waves.LOW, 2 * (u1 - waves.LOW))
+        us = [u for (u, _, _, _) in far.cells]
+        self.assertLess(min(us), -0.5)
+        self.assertGreater(max(us), 1.4)
+
+    def test_wide_view_does_not_tile(self):
+        # each noise texture repeats every 256 or 352 texels, which at zoom 4
+        # is 64 or 88 columns; the mixed fields and the grain must not
+        def lace(x, y):
+            return waves._mix(waves.LACE[(y % 256) * 256 + x % 256],
+                              waves.LACE2[(y % 352) * 352 + x % 352])
+
+        def blot(x, y):
+            return waves._mix(waves.BLOTCH[(y % 256) * 256 + x % 256],
+                              waves.BLOTCH2[(y % 352) * 352 + x % 352])
+
+        pts = [(x * 7, y * 5) for x in range(40) for y in range(40)]
+        for field in (lace, blot, waves._grain):
+            for dx, dy in ((256, 0), (352, 0), (0, 256), (0, 352), (512, 512)):
+                diff = sum(abs(field(x, y) - field(x + dx, y + dy)) for x, y in pts)
+                self.assertGreater(diff / len(pts), 0.05, (field, dx, dy))
+        for x, y in pts:                              # the mix's true period
+            self.assertEqual(lace(x, y), lace(x + 2816, y + 2816))
+        # a 400-column frame: columns 64 or 88 apart match no more often than
+        # columns a few cells further apart (the old single texture: 2.7x)
+        grid = waves.Grid(400, 30)
+        chars, _ = waves.waves(36.5, grid)
+
+        def same(shift):
+            return sum(chars[r * 400 + c] == chars[r * 400 + c + shift]
+                       for r in range(30) for c in range(400 - shift)) / (30 * (400 - shift))
+        for shift in (64, 88):
+            baseline = (same(shift - 3) + same(shift + 3)) / 2
+            self.assertLess(same(shift) / baseline, 1.5, shift)
 
     def test_tiny_terminal(self):
         for cols, rows in ((1, 1), (2, 1), (1, 3)):
@@ -124,7 +159,8 @@ class WavesTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_web_port_matches_python(self):
-        for t, zoom in ((0.0, 2), (2.5, 2), (9.1, 2), (21.7, 1), (14.2, 3), (36.0, 2), (59.9, 2)):
+        for t, zoom in ((0.0, 4), (2.5, 4), (9.1, 4), (21.7, 1), (14.2, 3), (36.0, 4),
+                        (44.4, 2), (59.9, 4), (36.5, 6)):
             js = json.loads(subprocess.run(
                 ["node", os.path.join(ROOT, "tests", "frame.mjs"), "70", "22", str(t), str(zoom)],
                 capture_output=True, text=True, check=True).stdout)
@@ -132,6 +168,30 @@ class WavesTest(unittest.TestCase):
             self.assertEqual(chars, js["chars"])
             flat = [round(v) for col in rgb for v in col]
             self.assertEqual(flat, js["rgb"])
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_web_layout(self):
+        out = json.loads(subprocess.run(
+            ["node", os.path.join(ROOT, "tests", "layout.mjs")],
+            capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out["desktop"], {"font": 7, "zoom": 4, "tall": False, "shore": 0})
+        # phones keep the desktop orientation with smaller characters; portrait
+        # slides the shoreline seaward so the beach gets a bigger share
+        self.assertEqual(out["phone"], {"font": 5, "zoom": 4, "tall": False, "shore": 0.1})
+        self.assertEqual(out["phoneLandscape"], {"font": 5, "zoom": 4, "tall": False, "shore": 0})
+        self.assertEqual(out["overrides"], {"font": 8, "zoom": 5, "tall": False, "shore": 0})
+        self.assertEqual(out["forcedTall"], {"font": 7, "zoom": 4, "tall": True, "shore": 0})
+        self.assertEqual(out["junk"], out["phone"])
+        now, old = out["phoneBands"], out["oldPhoneBands"]
+        self.assertGreater(now["sand"], old["sand"] + 0.1)
+        self.assertLess(now["sea"], old["sea"])
+        for band in ("sea", "surf", "sand"):
+            self.assertGreater(now[band], 0.15, band)
+        self.assertLess(now["sand"], 0.6)
+        # still the diagonal shoreline: not sea along the whole top and sand
+        # along the whole bottom like the opt-in tall layout
+        self.assertFalse(now["topSea"] and now["bottomSand"])
+        self.assertTrue(out["tallBands"]["topSea"] and out["tallBands"]["bottomSand"])
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ Options:
 | `--fps N` | 24 | frames per second |
 | `--seconds S` | 60 | length of one seamless loop |
 | `--sets N` | 8 | waves per loop (default: one every 7.5 s on average) |
-| `--zoom N` | 2 | scene scale; higher shows a wider view with finer foam |
+| `--zoom N` | 4 | scene scale; higher shows more sea and beach, with smaller waves and finer foam |
 | `--speed X` | 1.0 | time multiplier |
 | `--start S` | 0 | start time |
 | `--frames N` | – | headless: print N frames to stdout and exit |
@@ -47,10 +47,19 @@ Options:
 ## Web version
 
 `web/` holds a dependency-free port (`index.html` + `waves.js`) that draws the
-identical frames on a canvas sized to the window, using 8 px characters so a
+identical frames on a canvas sized to the window, using 7 px characters so a
 wide stretch of coast fits on screen. Click or press Space to pause.
+On phones (short side under 600 px) it uses 5 px characters so more of the
+scene fits, and in portrait it slides the shoreline seaward so the beach takes
+about half the screen instead of a strip down the right edge. It re-fits on
+resize and rotation.
+
+<img src="docs/mobile-screenshot.png" alt="phone screenshot" width="260">
+
 URL options: `?t=36.5&still` freezes a given moment, `?font=10` changes the
-character size, `?zoom=3` zooms the scene out further.
+character size, `?zoom=6` zooms the scene out further (`?zoom=2` is the closer
+view from before), `?layout=wide` forces the plain desktop geometry, and
+`?layout=tall` turns the scene so the shoreline runs across the screen.
 
 ```sh
 python3 -m http.server -d web 8000   # then open http://localhost:8000
@@ -84,7 +93,14 @@ also leaves a darker high-water line that dries over `LINE_DRY` seconds.
 
 Foam density is a mix of the swash at the waterline, an incoming bore and
 drifting foam patches, broken up by periodic value noise and mapped onto the
-`FOAM` ramp from deep teal to white. Every moving part (swell phase, noise
+`FOAM` ramp from deep teal to white.
+
+`--zoom` zooms out about the low-water mark: each step shows more open sea
+and dry beach, and the waves, their run-up and the noise all get smaller on
+screen. So that a wide, zoomed-out view never shows the noise tiling, every
+noise sample blends two textures with different periods (256 and 352 texels,
+which only line up every 2816), and the sand grain comes from an integer hash
+rather than a texture. Every moving part (swell phase, noise
 drift, shoreline wobble) repeats a whole number of times per loop, and every
 wave's timing is taken modulo the loop length, so the animation loops without a
 seam.
