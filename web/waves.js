@@ -2,26 +2,32 @@
 // Same FOAM ramp, colours, noise (same seed and PRNG) and seamless loop.
 "use strict";
 
-const SECONDS = 30.0;
-const SWELL = [3, 0.07];
+const SECONDS = 60.0;
+const SWELL = [8, 0.075];
 const FOAM = " .:~+ox0O8@";
 const SAND = ".,:;:+x";
 const BG = [5, 9, 11];
-const EDGE = 0.60;
+const LOW = 0.565;
 const BREAK = 0.30;
 const TEX = 256;
 const params = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
 const ZOOM = Math.max(1, parseInt(params.get("zoom") || "2", 10) || 2);
-const WAVELENGTH = 0.22;
+const WAVELENGTH = 0.15;
+const RIPPLES = 24;
+const SWELL_SPEED = 0.045;
+const DRY = 10.0;
+const LINE_DRY = 12.0;
+const SEED = 11;
 
 const DEEP = [24, 62, 68];
 const TEAL = [70, 140, 136];
 const WHITE = [232, 244, 240];
 const SAND_DRY = [104, 70, 46];
-const SAND_WET = [52, 36, 28];
+const SAND_WET = [52, 41, 39];
 const SPECK = [236, 140, 62];
 
-const mod = (a, n) => ((a % n) + n) % n;
+// Python's a % n: the sign follows n, and a non-negative remainder is untouched
+const mod = (a, n) => { const r = a % n; return r !== 0 && (r < 0) !== (n < 0) ? r + n : r; };
 
 // ---------------------------------------------------------------- noise
 
@@ -120,49 +126,130 @@ function makeGrid(cols, rows, zoom = ZOOM) {
   return grid;
 }
 
-// ---------------------------------------------------------------- frame
+// ---------------------------------------------------------------- schedule
 
-function drift(t, swell) {
+function makeSchedule(swell, seconds) {
   const [sets, amp] = swell;
-  const p = mod(t / SECONDS * sets, 1.0);
-  const rush = 0.34;
-  let e, de;
-  if (p < rush) {
-    const q = p / rush;
-    e = 1 - (1 - q) ** 2;
-    de = 2 * (1 - q) / rush;
-  } else {
-    const q = (p - rush) / (1 - rush);
-    e = 0.5 * (1 + Math.cos(Math.PI * q));
-    de = -0.5 * Math.PI * Math.sin(Math.PI * q) / (1 - rush);
+  const f = Math.min(1.0, seconds / 40.0, seconds / sets / 7.5);
+  const rand = mulberry32(SEED);
+  const gaps = [];
+  for (let k = 0; k < sets; k++) gaps.push(0.6 + 0.8 * rand());
+  let total = 0;
+  for (const g of gaps) total += g;
+  const waves = [];
+  let acc = 0.0;
+  for (let k = 0; k < sets; k++) {
+    const w = {};
+    w.start = seconds * acc / total;
+    acc += gaps[k];
+    const env = 1.0 + 0.3 * Math.sin(2 * Math.PI * 2 * w.start / seconds + 0.6);
+    w.size = (0.6 + 0.7 * rand()) * env;
+    w.rush = (1.6 + 0.9 * rand()) * f;
+    w.back = (5.0 + 2.5 * rand()) * f;
+    w.appr = (5.0 + 1.5 * rand()) * f;
+    const cyc = 0.5 + 1.2 * rand();
+    const ph = 2 * Math.PI * rand();
+    const shp = 0.15 + 0.2 * rand();
+    const bph = 2 * Math.PI * rand();
+    const reach = amp * w.size;
+    w.peak = new Float64Array(256);
+    w.skew = new Float64Array(256);
+    for (let i = 0; i < 256; i++) {
+      w.peak[i] = reach * (1 + shp * Math.sin(2 * Math.PI * cyc * i / 255 + ph));
+      w.skew[i] = 0.025 * Math.sin(2 * Math.PI * 1.3 * i / 255 + bph);
+    }
+    waves.push(w);
   }
-  return [EDGE + amp * (e - 0.5), amp * de * sets / SECONDS];
+  const pre = 20.0 * f;
+  return { f, pre, seconds, waves, since: (t, w) => mod(t - w.start + pre, seconds) - pre };
 }
 
-function shoreline(t, edge) {
+const SCHEDULE = makeSchedule(SWELL, SECONDS);
+
+// ---------------------------------------------------------------- frame
+
+function wobble(t) {
   const w = 2 * Math.PI * t / SECONDS;
-  const line = new Float64Array(256);
+  const out = new Float64Array(256);
   for (let i = 0; i < 256; i++) {
     const s = i / 255;
-    line[i] = edge
-      + 0.022 * Math.sin(2 * Math.PI * 3 * s + w)
+    out[i] = 0.022 * Math.sin(2 * Math.PI * 3 * s + w)
       + 0.013 * Math.sin(2 * Math.PI * 7 * s - 2 * w + 1.3)
       + 0.020 * (BLOTCH[mod(Math.floor(i / 2) * 7, TEX) * TEX + mod(i, TEX)] - 0.5);
   }
-  return line;
+  return out;
+}
+
+function drift(t, swell) {
+  const sched = SCHEDULE;
+  const run = new Float64Array(256);
+  const rushing = new Uint8Array(256);
+  for (const w of sched.waves) {
+    const dt = sched.since(t, w);
+    if (dt < 0 || dt >= w.rush + w.back) continue;
+    let e, up;
+    if (dt < w.rush) {
+      const q = dt / w.rush;
+      e = 1 - (1 - q) ** 2;
+      up = 1;
+    } else {
+      const q = (dt - w.rush) / w.back;
+      e = 0.5 * (1 + Math.cos(Math.PI * q));
+      up = 0;
+    }
+    for (let i = 0; i < 256; i++) {
+      const h = w.peak[i] * e;
+      if (h > run[i]) { run[i] = h; rushing[i] = up; }
+    }
+  }
+  const wob = wobble(t);
+  const edge = new Float64Array(256);
+  for (let i = 0; i < 256; i++) edge[i] = LOW + run[i] + wob[i];
+  return [edge, rushing];
 }
 
 function beach(t, edge, grid, chars, rgb) {
-  const high = EDGE + SWELL[1] * 0.5 + 0.02;
+  const sched = SCHEDULE;
+  const f = sched.f;
+  const dry = DRY * f, lineDry = LINE_DRY * f;
+  const recent = [];
+  for (const w of sched.waves) {
+    const back = sched.since(t, w) - w.rush;
+    if (back >= 0 && back < w.back + Math.max(dry, lineDry)) recent.push([w, back]);
+  }
+  const wob = wobble(t);
+  const slow = Math.floor(t / SECONDS * TEX);
   const n = grid.cols * grid.rows;
   for (let i = 0; i < n; i++) {
-    const wet = Math.min(1.0, Math.max(0.0, (high - grid.u[i]) / 0.07));
+    const s = grid.s[i], x = grid.x[i], y = grid.y[i];
+    const blot = BLOTCH[mod(y - slow, TEX) * TEX + mod(x - slow, TEX)];
+    const h = grid.u[i] + 0.06 * (blot - 0.5) - wob[s] - LOW;
+    let wet = Math.min(1.0, Math.max(0.0, (0.03 - h) / 0.06)) * 0.5;
+    let mark = 0.0;
+    for (const [w, back] of recent) {
+      const p = w.peak[s];
+      if (h < p) {
+        let c = 2 * h / p - 1;
+        c = c < -1 ? -1.0 : c;
+        const age = back - w.back * Math.acos(c) / Math.PI;
+        if (age < dry) {
+          const a = age < 0 ? 0.0 : age / dry;
+          const k = 1 - a * a * (3 - 2 * a);
+          if (k > wet) wet = k;
+        }
+      }
+      const z = (h - p + 0.004) / 0.012;
+      if (z * z < 9 && back < lineDry) {
+        const k = Math.exp(-z * z) * (1 - back / lineDry) ** 2;
+        if (k > mark) mark = k;
+      }
+    }
     chars[i] = grid.sandCh[i];
     if (grid.speck[i]) {
-      const k = 1.0 - 0.45 * wet;
+      const k = (1.0 - 0.6 * wet) * (1.0 - 0.6 * mark);
       rgb[i * 3] = SPECK[0] * k; rgb[i * 3 + 1] = SPECK[1] * k; rgb[i * 3 + 2] = SPECK[2] * k;
     } else {
-      const k = 0.35 + 0.8 * grid.level[i];
+      const k = (0.35 + 0.8 * grid.level[i]) * (1.0 - 0.6 * mark);
       for (let c = 0; c < 3; c++) {
         rgb[i * 3 + c] = (SAND_DRY[c] + (SAND_WET[c] - SAND_DRY[c]) * wet) * k;
       }
@@ -171,28 +258,34 @@ function beach(t, edge, grid, chars, rgb) {
 }
 
 function sea(t, edge, v, foam, swell, grid, chars, rgb) {
-  const [sets, amp] = swell;
-  const p = mod(t / SECONDS * sets, 1.0);
-  const line = shoreline(t, edge);
-  const low = EDGE - amp * 0.5;
-  let bore = null;
-  if (p >= 0.45) {
-    const k = (p - 0.45) / 0.55;
-    bore = BREAK + (low - 0.015 - BREAK) * Math.pow(k, 0.85);
+  const sched = SCHEDULE;
+  const crests = [], bores = [];
+  for (const w of sched.waves) {
+    const dt = sched.since(t, w);
+    if (dt >= 0) continue;
+    let pos;
+    if (dt >= -w.appr) {
+      const k = (dt + w.appr) / w.appr;
+      pos = BREAK + (LOW - 0.015 - BREAK) * Math.pow(k, 0.85);
+      bores.push([pos, w.size, w.skew]);
+    } else {
+      pos = BREAK - (-w.appr - dt) * SWELL_SPEED / sched.f;
+    }
+    if (pos > -0.2 && pos < BREAK + 0.1) crests.push([pos, w.size]);
   }
   const loop = t / SECONDS;
   const flow = Math.floor(loop * TEX * 3);
   const slow = Math.floor(loop * TEX * 1);
   const side = Math.floor(loop * TEX * 1);
-  const rushing = v > 0;
   const top = foam.length - 1;
   const n = grid.cols * grid.rows;
 
   for (let i = 0; i < n; i++) {
-    const u = grid.u[i], x = grid.x[i], y = grid.y[i];
+    const u = grid.u[i], s = grid.s[i], x = grid.x[i], y = grid.y[i];
     const lace = LACE[mod(y - flow, TEX) * TEX + mod(x - flow + side, TEX)];
     const blot = BLOTCH[mod(y - slow, TEX) * TEX + mod(x - slow, TEX)];
-    const d = u - line[grid.s[i]] + 0.06 * (blot - 0.5) + 0.025 * (lace - 0.5);
+    const rushing = v[s];
+    const d = u - edge[s] + 0.06 * (blot - 0.5) + 0.025 * (lace - 0.5);
     if (d > 0.0) {
       if (!rushing && d < 0.03) {
         const g = 1.0 - d / 0.03;
@@ -205,8 +298,14 @@ function sea(t, edge, v, foam, swell, grid, chars, rgb) {
     nn = nn < 0 ? 0 : nn > 1 ? 1 : nn;
     let energy;
     if (u < BREAK) {
-      const ph = (u - BREAK + 0.03 * (blot - 0.5)) / WAVELENGTH - p;
-      const crest = (0.5 + 0.5 * Math.cos(2 * Math.PI * ph)) ** 2;
+      const uu = u + 0.03 * (blot - 0.5);
+      let crest = 0.35 * (0.5 + 0.5 * Math.cos(2 * Math.PI * ((uu - BREAK) / WAVELENGTH
+        - loop * RIPPLES))) ** 2;
+      for (const [pos, size] of crests) {
+        const z = (uu - pos) / 0.05;
+        const c = size * Math.exp(-z * z);
+        if (c > crest) crest = c;
+      }
       const steep = u / BREAK;
       energy = (0.1 + 0.6 * steep * steep) * crest * (0.4 + blot);
     } else {
@@ -216,10 +315,11 @@ function sea(t, edge, v, foam, swell, grid, chars, rgb) {
       patch = patch < 0 ? 0 : patch > 1 ? 1 : patch;
       energy = 0.75 * patch * zone;
       energy += 1.2 * Math.exp(-dist / (rushing ? 0.12 : 0.07));
-      if (bore !== null) {
-        const b = bore + 0.04 * (blot - 0.5) - u;
+      for (const [pos, size, skew] of bores) {
+        const b = pos + skew[s] + 0.04 * (blot - 0.5) - u;
         if (b > -0.02) {
-          energy += 1.0 * Math.exp(-Math.abs(b) / 0.03) + 0.35 * Math.exp(-Math.max(b, 0) / 0.12);
+          energy += size * (1.0 * Math.exp(-Math.abs(b) / 0.03)
+            + 0.35 * Math.exp(-Math.max(b, 0) / 0.12));
         }
       }
     }
