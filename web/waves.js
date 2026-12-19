@@ -10,8 +10,9 @@ const BG = [5, 9, 11];
 const LOW = 0.565;
 const BREAK = 0.30;
 const TEX = 256;
+const TEX2 = 352;
 const params = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
-const ZOOM = Math.max(1, parseInt(params.get("zoom") || "2", 10) || 2);
+const ZOOM = Math.max(1, parseInt(params.get("zoom") || "4", 10) || 4);
 const WAVELENGTH = 0.15;
 const RIPPLES = 24;
 const SWELL_SPEED = 0.045;
@@ -89,8 +90,22 @@ function fbm(rand, size, cells, gain = 0.5) {
 const rng = mulberry32(7);
 const LACE = fbm(rng, TEX, [8, 4], 0.7);
 const BLOTCH = fbm(rng, TEX, [32, 16]);
-const GRAIN = new Float64Array(TEX * TEX);
-for (let i = 0; i < GRAIN.length; i++) GRAIN[i] = rng();
+// a second pair with a different period: their mix repeats only every 2816 texels
+const rng2 = mulberry32(13);
+const LACE2 = fbm(rng2, TEX2, [8, 4], 0.7);
+const BLOTCH2 = fbm(rng2, TEX2, [32, 16]);
+
+function mix(a, b) {
+  const v = 0.5 + (a + b - 1.0) * 0.7071;
+  return v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v;
+}
+
+// per-texel white noise from an integer hash: never repeats
+function grainAt(x, y) {
+  let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263)) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
 
 // ---------------------------------------------------------------- geometry
 
@@ -101,19 +116,22 @@ function makeGrid(cols, rows, zoom = ZOOM) {
     u: new Float64Array(n), s: new Int32Array(n),
     x: new Int32Array(n), y: new Int32Array(n),
     sandCh: new Array(n), speck: new Uint8Array(n), level: new Float64Array(n),
+    grain: new Float64Array(n),
   };
+  const scale = zoom / 2;
   const xs = Math.max(cols - 1, 1), ys = Math.max(rows - 1, 1);
   let i = 0;
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++, i++) {
       const xn = c / xs, yn = r / ys;
-      grid.u[i] = 0.56 * xn + 0.44 * yn;
+      grid.u[i] = LOW + (0.56 * xn + 0.44 * yn - LOW) * scale;
       grid.s[i] = Math.floor((xn - yn + 1.0) * 127.5);
       const nx = c * zoom, ny = r * 2 * zoom;
       grid.x[i] = nx;
       grid.y[i] = ny;
-      const g = GRAIN[mod(ny, TEX) * TEX + mod(nx, TEX)];
-      const b = BLOTCH[mod(ny * 3, TEX) * TEX + mod(nx * 3, TEX)];
+      const g = grainAt(nx, ny);
+      grid.grain[i] = g;
+      const b = mix(LACE[mod(ny, TEX) * TEX + mod(nx, TEX)], LACE2[mod(ny, TEX2) * TEX2 + mod(nx, TEX2)]);
       const level = 0.15 + 0.6 * b + 0.25 * g;
       let ch = SAND[Math.min(SAND.length - 1, Math.floor(level * SAND.length))];
       const speck = g > 0.93;
@@ -219,10 +237,12 @@ function beach(t, edge, grid, chars, rgb) {
   }
   const wob = wobble(t);
   const slow = Math.floor(t / SECONDS * TEX);
+  const slow2 = Math.floor(t / SECONDS * TEX2);
   const n = grid.cols * grid.rows;
   for (let i = 0; i < n; i++) {
     const s = grid.s[i], x = grid.x[i], y = grid.y[i];
-    const blot = BLOTCH[mod(y - slow, TEX) * TEX + mod(x - slow, TEX)];
+    const blot = mix(BLOTCH[mod(y - slow, TEX) * TEX + mod(x - slow, TEX)],
+      BLOTCH2[mod(y - slow2, TEX2) * TEX2 + mod(x - slow2, TEX2)]);
     const h = grid.u[i] + 0.06 * (blot - 0.5) - wob[s] - LOW;
     let wet = Math.min(1.0, Math.max(0.0, (0.03 - h) / 0.06)) * 0.5;
     let mark = 0.0;
@@ -277,13 +297,18 @@ function sea(t, edge, v, foam, swell, grid, chars, rgb) {
   const flow = Math.floor(loop * TEX * 3);
   const slow = Math.floor(loop * TEX * 1);
   const side = Math.floor(loop * TEX * 1);
+  const flow2 = Math.floor(loop * TEX2 * 3);
+  const slow2 = Math.floor(loop * TEX2 * 1);
+  const side2 = Math.floor(loop * TEX2 * 1);
   const top = foam.length - 1;
   const n = grid.cols * grid.rows;
 
   for (let i = 0; i < n; i++) {
     const u = grid.u[i], s = grid.s[i], x = grid.x[i], y = grid.y[i];
-    const lace = LACE[mod(y - flow, TEX) * TEX + mod(x - flow + side, TEX)];
-    const blot = BLOTCH[mod(y - slow, TEX) * TEX + mod(x - slow, TEX)];
+    const lace = mix(LACE[mod(y - flow, TEX) * TEX + mod(x - flow + side, TEX)],
+      LACE2[mod(y - flow2, TEX2) * TEX2 + mod(x - flow2 + side2, TEX2)]);
+    const blot = mix(BLOTCH[mod(y - slow, TEX) * TEX + mod(x - slow, TEX)],
+      BLOTCH2[mod(y - slow2, TEX2) * TEX2 + mod(x - slow2, TEX2)]);
     const rushing = v[s];
     const d = u - edge[s] + 0.06 * (blot - 0.5) + 0.025 * (lace - 0.5);
     if (d > 0.0) {
@@ -293,7 +318,7 @@ function sea(t, edge, v, foam, swell, grid, chars, rgb) {
       }
       continue;
     }
-    const grain = GRAIN[mod(y, TEX) * TEX + mod(x, TEX)] - 0.5;
+    const grain = grid.grain[i] - 0.5;
     let nn = 0.5 + 2.0 * (lace - 0.5) + 0.35 * grain;
     nn = nn < 0 ? 0 : nn > 1 ? 1 : nn;
     let energy;
@@ -306,7 +331,7 @@ function sea(t, edge, v, foam, swell, grid, chars, rgb) {
         const c = size * Math.exp(-z * z);
         if (c > crest) crest = c;
       }
-      const steep = u / BREAK;
+      const steep = u > 0.0 ? u / BREAK : 0.0;
       energy = (0.1 + 0.6 * steep * steep) * crest * (0.4 + blot);
     } else {
       const dist = -d;
@@ -347,7 +372,7 @@ function waves(t, grid, chars, rgb) {
 
 const canvas = document.getElementById("sea");
 const ctx = canvas.getContext("2d");
-const FONT_PX = Math.max(4, parseInt(params.get("font") || "8", 10) || 8);
+const FONT_PX = Math.max(4, parseInt(params.get("font") || "7", 10) || 7);
 let grid, chars, rgb, cw, ch;
 let paused = false, t = 0, last = performance.now();
 
