@@ -18,6 +18,7 @@ const MINOR = 10;
 const CHOP = [[0.110, 0.10, 24, 0.10], [0.074, -0.16, 30, 0.07], [0.052, 0.30, 36, 0.05]];
 const DRY = 10.0;
 const LINE_DRY = 12.0;
+const KNIT = 0.015;   // blend width where one wave's swash meets the next
 const SEED = 11;
 
 const DEEP = [24, 62, 68];
@@ -238,26 +239,58 @@ function wobble(t) {
   return out;
 }
 
+// how fast a wave's bore is moving when it reaches the low-water mark
+function arrive(w) { return (LOW - 0.015 - BREAK) * 0.7 / w.appr; }
+
+// starting slope of the run-up easing for a bin whose reach is p
+function slope(w, p) {
+  const c = arrive(w) * w.rush / p;
+  return c > 3.0 ? 3.0 : c;
+}
+
+// run-up easing: leaves the low-water mark at slope c (the bore's own speed)
+// and slows to a stop at the top of its reach
+function rise(q, c) { return q * (c + q * ((3.0 - 2.0 * c) + q * (c - 2.0))); }
+
+// wave w's run-up height in bin i, dt seconds after it reached the low-water
+// mark, and how much it is rushing (1) rather than draining (0); defined a
+// little before and after its time on the sand so it blends smoothly with
+// the waves around it. null when the wave plays no part.
+function runup(w, dt, i) {
+  const p = w.peak[i];
+  if (dt < 0) {
+    const h = arrive(w) * dt;
+    return h > -2 * KNIT ? [h, 1.0] : null;
+  }
+  if (dt < w.rush) return [p * rise(dt / w.rush, slope(w, p)), 1.0];
+  const q = (dt - w.rush) / w.back;
+  if (q < 1.0) return [0.5 * p * (1 + Math.cos(Math.PI * q)), 1.0 - smooth(q / 0.2)];
+  const s = (dt - w.rush - w.back) / (0.25 * w.back);
+  return s < 1.0 ? [-2 * KNIT * s * s, 0.0] : null;
+}
+
+// waterline per along-shore bin and how much the water there is rushing up;
+// overlapping waves blend with a smooth maximum (width KNIT), so a new
+// wave's swash meets the last backwash and turns it round without a corner
 function drift(t, swell) {
   const sched = SCHEDULE;
   const run = new Float64Array(256);
-  const rushing = new Uint8Array(256);
+  const rushing = new Float64Array(256);
   for (const w of sched.waves) {
     const dt = sched.since(t, w);
-    if (dt < 0 || dt >= w.rush + w.back) continue;
-    let e, up;
-    if (dt < w.rush) {
-      const q = dt / w.rush;
-      e = 1 - (1 - q) ** 2;
-      up = 1;
-    } else {
-      const q = (dt - w.rush) / w.back;
-      e = 0.5 * (1 + Math.cos(Math.PI * q));
-      up = 0;
-    }
+    if (dt < -2 * KNIT / arrive(w) || dt >= w.rush + 1.25 * w.back) continue;
     for (let i = 0; i < 256; i++) {
-      const h = w.peak[i] * e;
-      if (h > run[i]) { run[i] = h; rushing[i] = up; }
+      const hr = runup(w, dt, i);
+      if (hr === null) continue;
+      const h = hr[0], up = hr[1];
+      const a = run[i];
+      const m = 0.5 + 0.5 * (h - a) / KNIT;
+      if (m <= 0.0) continue;
+      if (m >= 1.0) { run[i] = h; rushing[i] = up; }
+      else {
+        run[i] = a + (h - a) * m + KNIT * m * (1 - m);
+        rushing[i] += (up - rushing[i]) * m;
+      }
     }
   }
   const wob = wobble(t);
@@ -330,9 +363,15 @@ function swells(t, sched) {
   const out = [];
   for (const w of sched.waves.concat(sched.minor)) {
     const dt = sched.since(t, w);
-    if (dt >= 0 || dt < -(w.appr + w.travel)) continue;
-    let fc, turn, fade;
-    if (dt < -w.appr) {
+    if (dt >= (w.peak !== null ? w.rush : 0.0) || dt < -(w.appr + w.travel)) continue;
+    let fc, turn, fade, lift = null;
+    if (dt >= 0) {                     // the bore runs on up the sand
+      const q = dt / w.rush;
+      lift = w.peak.map((p) => p * rise(q, slope(w, p)));
+      fc = LOW - 0.015;
+      turn = 0.0;
+      fade = 1.0 - smooth(q);
+    } else if (dt < -w.appr) {
       const k = (dt + w.appr + w.travel) / w.travel;
       const p = k * (1.15 - 0.15 * k);
       fc = ORIGIN + (BREAK - ORIGIN) * p;
@@ -365,7 +404,7 @@ function swells(t, sched) {
       height[i] = grow * up;
       cap[i] = whiten * up;
       bore[i] = w.size * brk * fade * (0.25 + 0.75 * st);
-      pos[i] = fc + w.skew[i] + w.ang * (si - 0.5) * turn;
+      pos[i] = fc + w.skew[i] + w.ang * (si - 0.5) * turn + (lift !== null ? lift[i] : 0.0);
     }
     out.push([pos, height, cap, bore, back, front]);
   }
@@ -394,8 +433,8 @@ function sea(t, edge, v, foam, swell, grid, chars, rgb) {
     const rushing = v[s];
     const d = u - edge[s] + 0.06 * (blot - 0.5) + 0.025 * (lace - 0.5);
     if (d > 0.0) {
-      if (!rushing && d < 0.03) {
-        const g = 1.0 - d / 0.03;
+      if (rushing < 1.0 && d < 0.03) {
+        const g = (1.0 - d / 0.03) * (1.0 - rushing);
         rgb[i * 3] += 45 * g; rgb[i * 3 + 1] += 50 * g; rgb[i * 3 + 2] += 50 * g;
       }
       continue;
@@ -426,7 +465,7 @@ function sea(t, edge, v, foam, swell, grid, chars, rgb) {
     let patch = (blot - 0.5) / 0.35;
     patch = patch < 0 ? 0 : patch > 1 ? 1 : patch;
     let energy = 0.5 * patch * zone;
-    energy += 1.2 * Math.exp(-dist / (rushing ? 0.12 : 0.07));
+    energy += 1.2 * Math.exp(-dist / (0.07 + 0.05 * rushing));
 
     // the swells: a raised, brighter hump while unbroken, foam once broken
     for (const [pos, height, cap, bore, back, front] of trains) {

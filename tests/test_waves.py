@@ -128,8 +128,10 @@ class WavesTest(unittest.TestCase):
             prev = None
             for k in range(0, int(life * 24) + 1, 3):
                 t = w.start - life + 1e-6 + k / 24
+                # breaking waves' bores carry on up the sand during the rush
                 alive = [o for o in everyone
-                         if -(o.appr + o.travel) <= sched.since(t, o) < 0]
+                         if -(o.appr + o.travel) <= sched.since(t, o)
+                         < (o.rush if o.peak is not None else 0)]
                 pos, height, cap, bore, _, _ = waves.swells(t, sched)[alive.index(w)]
                 if k == 0:
                     self.assertLess(max(height) + max(bore), 1e-6)
@@ -153,6 +155,54 @@ class WavesTest(unittest.TestCase):
                 jumps = [i for i in far if prev[i] in calm and cur[i] in heavy]
                 self.assertEqual(jumps, [], (start, k))
                 prev = cur
+
+    def test_runup_hand_off_is_smooth(self):
+        # where the next wave runs up over the last one's backwash, the
+        # waterline turns round smoothly: sampled at 240 fps over the whole
+        # loop it never changes speed suddenly (a hard max of the two run-up
+        # curves, or a run-up that starts at full speed, shows up as a spike)
+        fps = 240
+        bins = (0, 40, 96, 128, 170, 255)
+        runs = [waves.drift(k / fps, waves.SWELL)[0] for k in range(int(waves.SECONDS * fps) + 3)]
+        worst = 0.0
+        for b in bins:
+            x = [e[b] for e in runs]
+            v = [(q - p) * fps for p, q in zip(x, x[1:])]
+            worst = max(worst, max(abs(q - p) * fps for p, q in zip(v, v[1:])))
+        self.assertLess(worst, 1.0)
+
+    def test_bore_runs_on_up_the_sand(self):
+        # the breaking foam does not vanish when its wave reaches the
+        # low-water mark: it carries on up the sand and fades out, so the
+        # total foam of all bores never drops between frames at 240 fps
+        sched = waves.schedule(waves.SWELL)
+        fps = 240
+        for w in sched.waves:
+            prev = None
+            for k in range(-fps // 2, fps // 2):
+                t = w.start + k / fps
+                total = sum(sum(bore) for _, _, _, bore, _, _ in waves.swells(t, sched))
+                if prev is not None:
+                    self.assertLess(abs(total - prev), 2.0, (w.start, k))
+                prev = total
+
+    def test_no_foam_pops_at_hand_off(self):
+        # around each wave's arrival at the shore, few near-shore water cells
+        # jump five or more steps up or down the foam ramp between 24 fps frames
+        grid = waves.Grid(120, 40)
+        lvl = {c: i for i, c in enumerate(waves.FOAM)}
+        near = [i for i, (u, _, _, _) in enumerate(grid.cells)
+                if waves.LOW - 0.08 < u < waves.LOW + 0.2]
+        worst = 0
+        for w in waves.schedule(waves.SWELL).waves:
+            prev, _ = waves.waves(w.start - 0.5, grid)
+            for k in range(1, 25):
+                cur, _ = waves.waves(w.start - 0.5 + k / 24, grid)
+                big = sum(1 for i in near if prev[i] in lvl and cur[i] in lvl
+                          and abs(lvl[prev[i]] - lvl[cur[i]]) >= 5)
+                worst = max(worst, big)
+                prev = cur
+        self.assertLess(worst, 20)
 
     def test_crests_are_broken(self):
         # no swell is one even full-width front: along every crest some
@@ -233,7 +283,9 @@ class WavesTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_web_port_matches_python(self):
         for t, zoom in ((0.0, 4), (2.5, 4), (9.1, 4), (21.7, 1), (14.2, 3), (36.0, 4),
-                        (44.4, 2), (59.9, 4), (36.5, 6)):
+                        (44.4, 2), (59.9, 4), (36.5, 6),
+                        # mid hand-off: a bore running up over the last backwash
+                        (0.4, 4), (30.9, 4), (52.8, 4), (53.2, 4)):
             js = json.loads(subprocess.run(
                 ["node", os.path.join(ROOT, "tests", "frame.mjs"), "70", "22", str(t), str(zoom)],
                 capture_output=True, text=True, check=True).stdout)
