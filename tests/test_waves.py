@@ -169,6 +169,25 @@ class WavesTest(unittest.TestCase):
             flat = [round(v) for col in rgb for v in col]
             self.assertEqual(flat, js["rgb"])
 
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_web_layout(self):
+        out = json.loads(subprocess.run(
+            ["node", os.path.join(ROOT, "tests", "layout.mjs")],
+            capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out["desktop"], {"font": 7, "zoom": 4, "tall": False})
+        self.assertEqual(out["phone"], {"font": 11, "zoom": 3, "tall": True})
+        self.assertEqual(out["phoneLandscape"], {"font": 11, "zoom": 3, "tall": False})
+        self.assertEqual(out["overrides"], {"font": 8, "zoom": 5, "tall": False})
+        self.assertEqual(out["forcedTall"], {"font": 7, "zoom": 4, "tall": True})
+        self.assertEqual(out["junk"], out["phone"])
+        # portrait phone: sea, surf and sand each get a fair share of the screen
+        for band in ("sea", "surf", "sand"):
+            self.assertGreater(out["phoneBands"][band], 0.2, band)
+            self.assertLess(out["phoneBands"][band], 0.5, band)
+        # and the shoreline runs across the screen: sea along the top, sand along the bottom
+        self.assertTrue(out["phoneBands"]["topSea"] and out["phoneBands"]["bottomSand"])
+        self.assertFalse(out["wideOnPhone"]["topSea"] and out["wideOnPhone"]["bottomSand"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -49,9 +49,17 @@ Options:
 `web/` holds a dependency-free port (`index.html` + `waves.js`) that draws the
 identical frames on a canvas sized to the window, using 7 px characters so a
 wide stretch of coast fits on screen. Click or press Space to pause.
+On phones (short side under 600 px) it uses 11 px characters and zoom 3, and
+in portrait it turns the scene so the shoreline runs across the screen, with
+the sea at the top and the beach along the bottom. It re-fits on resize and
+rotation.
+
+<img src="docs/mobile-screenshot.png" alt="phone screenshot" width="260">
+
 URL options: `?t=36.5&still` freezes a given moment, `?font=10` changes the
 character size, `?zoom=6` zooms the scene out further (`?zoom=2` is the closer
-view from before).
+view from before), and `?layout=wide` or `?layout=tall` forces the desktop or
+portrait layout.
 
 ```sh
 python3 -m http.server -d web 8000   # then open http://localhost:8000

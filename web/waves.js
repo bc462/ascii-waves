@@ -109,7 +109,12 @@ function grainAt(x, y) {
 
 // ---------------------------------------------------------------- geometry
 
-function makeGrid(cols, rows, zoom = ZOOM) {
+// tall: lay the scene out for a portrait screen. The beach is downhill
+// instead of to the right, so the shoreline runs across the screen (about 30
+// degrees off horizontal on a phone) and sea, surf and sand each get a band
+// of the height (shifted seaward a little so open sea doesn't fill half the
+// screen). The default (wide) layout is the same as waves.py.
+function makeGrid(cols, rows, zoom = ZOOM, tall = false) {
   const n = cols * rows;
   const grid = {
     cols, rows,
@@ -123,8 +128,9 @@ function makeGrid(cols, rows, zoom = ZOOM) {
   let i = 0;
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++, i++) {
-      const xn = c / xs, yn = r / ys;
-      grid.u[i] = LOW + (0.56 * xn + 0.44 * yn - LOW) * scale;
+      const xn = tall ? r / ys : c / xs, yn = tall ? c / xs : r / ys;
+      const raw = tall ? 0.04 + 0.76 * xn + 0.24 * yn : 0.56 * xn + 0.44 * yn;
+      grid.u[i] = LOW + (raw - LOW) * scale;
       grid.s[i] = Math.floor((xn - yn + 1.0) * 127.5);
       const nx = c * zoom, ny = r * 2 * zoom;
       grid.x[i] = nx;
@@ -368,11 +374,29 @@ function waves(t, grid, chars, rgb) {
   sea(t, edge, v, FOAM, SWELL, grid, chars, rgb);
 }
 
+// ---------------------------------------------------------------- layout
+
+// Character size, zoom and orientation for a w x h CSS-pixel window.
+// Phones (short side under 600 px) get bigger characters so they read as
+// characters, and zoom 3 (still further out than the old default of 2) so
+// the surf keeps some size on the smaller grid; portrait windows get the
+// tall layout. ?font=, ?zoom= and
+// ?layout=wide|tall override the choices.
+function chooseLayout(w, h, q) {
+  const small = Math.min(w, h) < 600;
+  const num = (k) => { const v = parseInt(q.get(k) || "", 10); return v > 0 ? v : 0; };
+  const forced = q.get("layout");
+  return {
+    font: Math.max(4, num("font") || (small ? 11 : 7)),
+    zoom: Math.max(1, num("zoom") || (small ? 3 : 4)),
+    tall: forced === "tall" ? true : forced === "wide" ? false : h > w,
+  };
+}
+
 // ---------------------------------------------------------------- canvas
 
 const canvas = document.getElementById("sea");
 const ctx = canvas.getContext("2d");
-const FONT_PX = Math.max(4, parseInt(params.get("font") || "7", 10) || 7);
 let grid, chars, rgb, cw, ch;
 let paused = false, t = 0, last = performance.now();
 
@@ -384,12 +408,13 @@ function resize() {
   canvas.style.width = w + "px";
   canvas.style.height = h + "px";
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.font = FONT_PX + "px Menlo, Consolas, 'DejaVu Sans Mono', monospace";
+  const lay = chooseLayout(w, h, params);
+  ctx.font = lay.font + "px Menlo, Consolas, 'DejaVu Sans Mono', monospace";
   ctx.textBaseline = "top";
   cw = ctx.measureText("M").width;
-  ch = Math.round(FONT_PX * 1.2);
+  ch = Math.round(lay.font * 1.2);
   const cols = Math.max(1, Math.ceil(w / cw)), rows = Math.max(1, Math.ceil(h / ch));
-  grid = makeGrid(cols, rows);
+  grid = makeGrid(cols, rows, lay.zoom, lay.tall);
   chars = new Array(cols * rows);
   rgb = new Float64Array(cols * rows * 3);
 }
@@ -421,6 +446,7 @@ function frame(now) {
 }
 
 window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", resize);
 window.addEventListener("keydown", (e) => { if (e.key === " ") { paused = !paused; e.preventDefault(); } });
 canvas.addEventListener("click", () => { paused = !paused; });
 if (params.has("t")) { t = parseFloat(params.get("t")) || 0; paused = params.has("still"); }
