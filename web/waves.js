@@ -13,9 +13,9 @@ const TEX = 256;
 const TEX2 = 352;
 const params = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
 const ZOOM = Math.max(1, parseInt(params.get("zoom") || "4", 10) || 4);
-const WAVELENGTH = 0.15;
-const RIPPLES = 24;
-const SWELL_SPEED = 0.045;
+const ORIGIN = -1.0;
+const MINOR = 10;
+const CHOP = [[0.110, 0.10, 24, 0.10], [0.074, -0.16, 30, 0.07], [0.052, 0.30, 36, 0.05]];
 const DRY = 10.0;
 const LINE_DRY = 12.0;
 const SEED = 11;
@@ -154,6 +154,20 @@ function makeGrid(cols, rows, zoom = ZOOM, tall = false, shore = 0) {
 
 // ---------------------------------------------------------------- schedule
 
+// a swell's journey in from deep water: how long it takes, the slant of its
+// crest, its length, and where along the crest it stands up or fades
+function shape(w, rand, f) {
+  w.travel = (22.0 + 4.0 * rand()) * f;
+  w.ang = 0.24 * (rand() - 0.5);
+  w.wl = 0.7 + 0.6 * rand();
+  w.c1 = 1.2 + 1.4 * rand();
+  w.p1 = 2 * Math.PI * rand();
+  w.d1 = 6.0 * (rand() - 0.5);
+  w.c2 = 3.0 + 3.0 * rand();
+  w.p2 = 2 * Math.PI * rand();
+  w.d2 = 8.0 * (rand() - 0.5);
+}
+
 function makeSchedule(swell, seconds) {
   const [sets, amp] = swell;
   const f = Math.min(1.0, seconds / 40.0, seconds / sets / 7.5);
@@ -186,8 +200,26 @@ function makeSchedule(swell, seconds) {
     }
     waves.push(w);
   }
-  const pre = 20.0 * f;
-  return { f, pre, seconds, waves, since: (t, w) => mod(t - w.start + pre, seconds) - pre };
+  // a second stream for the swell shapes and the smaller swells, so the
+  // breaking waves keep their timing and run-up
+  const rand2 = mulberry32(SEED + 1);
+  for (const w of waves) shape(w, rand2, f);
+  const minor = [];
+  for (let k = 0; k < MINOR; k++) {
+    const w = {};
+    w.start = seconds * (k + 0.8 * rand2()) / MINOR;
+    w.size = 0.25 + 0.3 * rand2();
+    w.appr = (3.5 + 1.5 * rand2()) * f;
+    w.rush = w.back = 0.0;
+    w.peak = null;
+    const bph = 2 * Math.PI * rand2();
+    w.skew = new Float64Array(256);
+    for (let i = 0; i < 256; i++) w.skew[i] = 0.025 * Math.sin(2 * Math.PI * 1.3 * i / 255 + bph);
+    shape(w, rand2, f);
+    minor.push(w);
+  }
+  const pre = 33.0 * f;
+  return { f, pre, seconds, waves, minor, since: (t, w) => mod(t - w.start + pre, seconds) - pre };
 }
 
 const SCHEDULE = makeSchedule(SWELL, SECONDS);
@@ -285,22 +317,64 @@ function beach(t, edge, grid, chars, rgb) {
   }
 }
 
+function smooth(x) {
+  x = x < 0.0 ? 0.0 : x > 1.0 ? 1.0 : x;
+  return x * x * (3 - 2 * x);
+}
+
+// Every swell on its way in, as per-along-shore-bin arrays: born far out at
+// ORIGIN as a low hump, it shoals as it crosses open water (grows, shortens,
+// steepens, swings round to face the beach, stands up along more of its
+// crest), then tips over near BREAK into a bore of foam. See waves.py.
+function swells(t, sched) {
+  const out = [];
+  for (const w of sched.waves.concat(sched.minor)) {
+    const dt = sched.since(t, w);
+    if (dt >= 0 || dt < -(w.appr + w.travel)) continue;
+    let fc, turn, fade;
+    if (dt < -w.appr) {
+      const k = (dt + w.appr + w.travel) / w.travel;
+      const p = k * (1.15 - 0.15 * k);
+      fc = ORIGIN + (BREAK - ORIGIN) * p;
+      turn = 1.0 - p;
+      fade = 1.0;
+    } else {
+      const k = (dt + w.appr) / w.appr;
+      fc = BREAK + (LOW - 0.015 - BREAK) * k * (1.3 - 0.3 * k);
+      turn = 0.0;
+      fade = w.peak !== null ? 1.0 : (1.0 - k) * (1.0 - k);
+    }
+    let x = (fc - ORIGIN) / (BREAK - ORIGIN);
+    x = x > 1.0 ? 1.0 : x;
+    const grow = w.size * x * x;
+    const whiten = 0.45 * w.size * smooth((x - 0.72) / 0.28);
+    const back = w.wl * (0.13 - 0.07 * x);
+    const front = w.wl * (0.10 - 0.07 * x);
+    const ph1 = w.p1 + w.d1 * x, ph2 = w.p2 + w.d2 * x;
+    const pos = new Float64Array(256), height = new Float64Array(256);
+    const cap = new Float64Array(256), bore = new Float64Array(256);
+    for (let i = 0; i < 256; i++) {
+      const si = i / 255;
+      const q = 0.5 + 0.32 * Math.sin(2 * Math.PI * w.c1 * si + ph1)
+        + 0.22 * Math.sin(2 * Math.PI * w.c2 * si + ph2);
+      const st = smooth((q - 0.3) / 0.4);
+      // the tallest stretches break first, further out; weak ones later
+      const b0 = BREAK - (0.02 + 0.09 * st) * w.size;
+      const brk = smooth((fc - b0) / (BREAK + 0.06 - b0));
+      const up = (0.05 + 0.95 * st) * (1.0 - brk);
+      height[i] = grow * up;
+      cap[i] = whiten * up;
+      bore[i] = w.size * brk * fade * (0.25 + 0.75 * st);
+      pos[i] = fc + w.skew[i] + w.ang * (si - 0.5) * turn;
+    }
+    out.push([pos, height, cap, bore, back, front]);
+  }
+  return out;
+}
+
 function sea(t, edge, v, foam, swell, grid, chars, rgb) {
   const sched = SCHEDULE;
-  const crests = [], bores = [];
-  for (const w of sched.waves) {
-    const dt = sched.since(t, w);
-    if (dt >= 0) continue;
-    let pos;
-    if (dt >= -w.appr) {
-      const k = (dt + w.appr) / w.appr;
-      pos = BREAK + (LOW - 0.015 - BREAK) * Math.pow(k, 0.85);
-      bores.push([pos, w.size, w.skew]);
-    } else {
-      pos = BREAK - (-w.appr - dt) * SWELL_SPEED / sched.f;
-    }
-    if (pos > -0.2 && pos < BREAK + 0.1) crests.push([pos, w.size]);
-  }
+  const trains = swells(t, sched);
   const loop = t / SECONDS;
   const flow = Math.floor(loop * TEX * 3);
   const slow = Math.floor(loop * TEX * 1);
@@ -329,36 +403,59 @@ function sea(t, edge, v, foam, swell, grid, chars, rgb) {
     const grain = grid.grain[i] - 0.5;
     let nn = 0.5 + 2.0 * (lace - 0.5) + 0.35 * grain;
     nn = nn < 0 ? 0 : nn > 1 ? 1 : nn;
-    let energy;
-    if (u < BREAK) {
-      const uu = u + 0.03 * (blot - 0.5);
-      let crest = 0.35 * (0.5 + 0.5 * Math.cos(2 * Math.PI * ((uu - BREAK) / WAVELENGTH
-        - loop * RIPPLES))) ** 2;
-      for (const [pos, size] of crests) {
-        const z = (uu - pos) / 0.05;
-        const c = size * Math.exp(-z * z);
-        if (c > crest) crest = c;
+    const uu = u + 0.03 * (blot - 0.5);
+    const si = s / 255;
+
+    // wind chop: small crossing wave trains in drifting groups
+    let lift = 0.0;
+    let calm = (BREAK + 0.05 - u) / 0.12;
+    if (calm > 0.0) {
+      calm = calm > 1.0 ? 1.0 : calm;
+      for (const [wl, slant, per, amp] of CHOP) {
+        const c = 0.5 + 0.5 * Math.cos(2 * Math.PI * ((uu + slant * si) / wl - loop * per));
+        const grp = 0.5 + 0.5 * Math.sin(2 * Math.PI * ((uu - slant * si) / (6 * wl)
+          + 1.7 * si - loop * Math.floor(per / 12)));
+        lift += amp * c * c * grp * calm;
       }
-      const steep = u > 0.0 ? u / BREAK : 0.0;
-      energy = (0.1 + 0.6 * steep * steep) * crest * (0.4 + blot);
-    } else {
-      const dist = -d;
-      const zone = Math.min(1.0, (u - BREAK) / 0.10);
-      let patch = (blot - 0.35) / 0.35;
-      patch = patch < 0 ? 0 : patch > 1 ? 1 : patch;
-      energy = 0.75 * patch * zone;
-      energy += 1.2 * Math.exp(-dist / (rushing ? 0.12 : 0.07));
-      for (const [pos, size, skew] of bores) {
-        const b = pos + skew[s] + 0.04 * (blot - 0.5) - u;
-        if (b > -0.02) {
-          energy += size * (1.0 * Math.exp(-Math.abs(b) / 0.03)
-            + 0.35 * Math.exp(-Math.max(b, 0) / 0.12));
+    }
+
+    // surf zone: drifting foam patches, and the swash riding the waterline
+    const dist = -d;
+    let zone = (u - BREAK) / 0.10;
+    zone = zone < 0 ? 0 : zone > 1 ? 1 : zone;
+    let patch = (blot - 0.5) / 0.35;
+    patch = patch < 0 ? 0 : patch > 1 ? 1 : patch;
+    let energy = 0.5 * patch * zone;
+    energy += 1.2 * Math.exp(-dist / (rushing ? 0.12 : 0.07));
+
+    // the swells: a raised, brighter hump while unbroken, foam once broken
+    for (const [pos, height, cap, bore, back, front] of trains) {
+      const z = uu - pos[s];
+      if (z > 0.3 || z < -0.5) continue;
+      let h = height[s];
+      if (h > 0.0) {
+        const r = z / (z > 0 ? front : back);
+        const g = Math.exp(-r * r);
+        lift += h * g;
+        energy += cap[s] * g * g;
+      }
+      h = bore[s];
+      if (h > 0.0) {
+        const b = pos[s] + 0.04 * (blot - 0.5) - u;
+        // a bright front with a soft leading edge, and patchy foam left behind it
+        if (b >= 0.0) {
+          energy += h * (Math.exp(-b / 0.03) + (0.1 + 0.5 * blot) * Math.exp(-b / 0.16));
+        } else if (b > -0.06) {
+          const r = b / 0.015;
+          energy += h * (1.1 + 0.5 * blot) * Math.exp(-r * r);
         }
       }
     }
+
     if (energy > 1.3) energy = 1.3;
+    if (lift > 0.5) lift = 0.5;
     let f = energy * 1.1 - 0.8 * (1.0 - nn);
-    const base = 0.12 + 0.24 * nn * (0.6 + 0.8 * blot);
+    const base = 0.08 + 0.14 * nn * (0.6 + 0.8 * blot) + lift * (0.35 + 0.4 * nn);
     if (f < base) f = base;
     if (f > 1.0) f = 1.0;
     chars[i] = foam[Math.floor(f * top + 0.5)];

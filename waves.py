@@ -28,9 +28,10 @@ BREAK = 0.30                   # where the swell starts to break
 TEX = 256                      # side of the periodic noise textures
 TEX2 = 352                     # side of the second set; lcm(256, 352) = 2816
 ZOOM = 4                       # scene scale: higher = zoomed further out
-WAVELENGTH = 0.15              # spacing of the small background swell offshore
-RIPPLES = 24                   # background swell crests per loop
-SWELL_SPEED = 0.045            # how fast a wave's crest crosses open water
+ORIGIN = -1.0                  # where swells are born, far out beyond the screen
+MINOR = 10                     # smaller swells per loop that never reach the sand
+# wind chop on open water: (wavelength, slant, crests per loop, height)
+CHOP = ((0.110, 0.10, 24, 0.10), (0.074, -0.16, 30, 0.07), (0.052, 0.30, 36, 0.05))
 DRY = 10.0                     # seconds for wet sand to dry out
 LINE_DRY = 12.0                # seconds for the high-water line to dry out
 SEED = 11                      # seed of the wave schedule
@@ -162,7 +163,22 @@ def _sand_cell(x, y, g):
 
 class Wave:
     """One wave of the loop; every number comes from a seeded PRNG."""
-    __slots__ = ("start", "size", "rush", "back", "appr", "peak", "skew")
+    __slots__ = ("start", "size", "rush", "back", "appr", "peak", "skew",
+                 "travel", "ang", "wl", "c1", "p1", "d1", "c2", "p2", "d2")
+
+
+def _shape(w, rand, f):
+    """A swell's journey in from deep water: how long it takes, the slant of
+    its crest, its length, and where along the crest it stands up or fades."""
+    w.travel = (22.0 + 4.0 * rand()) * f
+    w.ang = 0.24 * (rand() - 0.5)
+    w.wl = 0.7 + 0.6 * rand()
+    w.c1 = 1.2 + 1.4 * rand()
+    w.p1 = 2 * math.pi * rand()
+    w.d1 = 6.0 * (rand() - 0.5)
+    w.c2 = 3.0 + 3.0 * rand()
+    w.p2 = 2 * math.pi * rand()
+    w.d2 = 8.0 * (rand() - 0.5)
 
 
 class Schedule:
@@ -170,7 +186,7 @@ class Schedule:
         sets, amp = swell
         # squeeze timings so a short loop still fits every wave's life
         self.f = f = min(1.0, seconds / 40.0, seconds / sets / 7.5)
-        self.pre = 20.0 * f
+        self.pre = 33.0 * f            # a swell's whole trip in from deep water
         self.seconds = seconds
         rand = _mulberry32(SEED)
         gaps = [0.6 + 0.8 * rand() for _ in range(sets)]
@@ -199,6 +215,24 @@ class Schedule:
             w.skew = [0.025 * math.sin(2 * math.pi * 1.3 * i / 255 + bph)
                       for i in range(256)]
             self.waves.append(w)
+        # a second stream for the swell shapes and the smaller swells, so the
+        # breaking waves keep their timing and run-up
+        rand = _mulberry32(SEED + 1)
+        for w in self.waves:
+            _shape(w, rand, f)
+        self.minor = []
+        for k in range(MINOR):
+            w = Wave()
+            w.start = seconds * (k + 0.8 * rand()) / MINOR
+            w.size = 0.25 + 0.3 * rand()
+            w.appr = (3.5 + 1.5 * rand()) * f
+            w.rush = w.back = 0.0
+            w.peak = None
+            bph = 2 * math.pi * rand()
+            w.skew = [0.025 * math.sin(2 * math.pi * 1.3 * i / 255 + bph)
+                      for i in range(256)]
+            _shape(w, rand, f)
+            self.minor.append(w)
 
     def since(self, t, w):
         """Seconds since wave w began its rush (negative while it approaches)."""
@@ -314,24 +348,71 @@ def beach(t, edge, grid):
     return chars, rgb
 
 
+def _smooth(x):
+    x = 0.0 if x < 0.0 else (1.0 if x > 1.0 else x)
+    return x * x * (3 - 2 * x)
+
+
+def swells(t, sched):
+    """Every swell on its way in, as per-along-shore-bin arrays.
+
+    A swell is born at ORIGIN, far out to sea, as a long low hump with
+    almost no height. As it crosses open water it shoals: it grows, its
+    crest shortens and steepens, its slanted crest swings round to face the
+    beach, and the patches where it stands up spread along the crest. Near
+    BREAK it tips over, tallest stretches first, turning from a raised hump
+    into a line of foam (a bore) that runs in towards the low-water mark.
+    Returns a list of (pos, height, cap, bore, back, front): per bin the
+    crest position, unbroken height, whitecap and breaking foam, then the
+    widths of the crest's seaward and shoreward faces.
+    """
+    out = []
+    for w in sched.waves + sched.minor:
+        dt = sched.since(t, w)
+        if dt >= 0 or dt < -(w.appr + w.travel):
+            continue
+        if dt < -w.appr:                                # crossing open water
+            k = (dt + w.appr + w.travel) / w.travel
+            p = k * (1.15 - 0.15 * k)                   # a little faster in deep water
+            fc = ORIGIN + (BREAK - ORIGIN) * p
+            turn = 1.0 - p
+            fade = 1.0
+        else:                                           # broken: a bore runs in
+            k = (dt + w.appr) / w.appr
+            fc = BREAK + (LOW - 0.015 - BREAK) * k * (1.3 - 0.3 * k)
+            turn = 0.0
+            fade = 1.0 if w.peak is not None else (1.0 - k) * (1.0 - k)
+        x = (fc - ORIGIN) / (BREAK - ORIGIN)
+        x = 1.0 if x > 1.0 else x
+        grow = w.size * x * x
+        whiten = 0.45 * w.size * _smooth((x - 0.72) / 0.28)
+        back = w.wl * (0.13 - 0.07 * x)
+        front = w.wl * (0.10 - 0.07 * x)
+        ph1 = w.p1 + w.d1 * x
+        ph2 = w.p2 + w.d2 * x
+        skew = w.skew
+        pos, height, cap, bore = [], [], [], []
+        for i in range(256):
+            si = i / 255
+            q = (0.5 + 0.32 * math.sin(2 * math.pi * w.c1 * si + ph1)
+                 + 0.22 * math.sin(2 * math.pi * w.c2 * si + ph2))
+            st = _smooth((q - 0.3) / 0.4)               # how much this stretch stands up
+            # the tallest stretches break first, further out; weak ones later
+            b0 = BREAK - (0.02 + 0.09 * st) * w.size
+            brk = _smooth((fc - b0) / (BREAK + 0.06 - b0))
+            up = (0.05 + 0.95 * st) * (1.0 - brk)
+            height.append(grow * up)
+            cap.append(whiten * up)
+            bore.append(w.size * brk * fade * (0.25 + 0.75 * st))
+            pos.append(fc + skew[i] + w.ang * (si - 0.5) * turn)
+        out.append((pos, height, cap, bore, back, front))
+    return out
+
+
 def sea(t, edge, v, foam, swell, grid, chars, rgb):
     """Paint water and foam over the beach wherever the sea currently is."""
     sched = schedule(swell)
-    # each wave crosses open water as a swell line, then breaks into a bore
-    # that runs in to the low-water mark just as its rush begins
-    crests, bores = [], []
-    for w in sched.waves:
-        dt = sched.since(t, w)
-        if dt >= 0:
-            continue
-        if dt >= -w.appr:
-            k = (dt + w.appr) / w.appr
-            pos = BREAK + (LOW - 0.015 - BREAK) * k ** 0.85
-            bores.append((pos, w.size, w.skew))
-        else:
-            pos = BREAK - (-w.appr - dt) * SWELL_SPEED / sched.f
-        if -0.2 < pos < BREAK + 0.1:
-            crests.append((pos, w.size))
+    trains = swells(t, sched)
 
     # noise drifts shoreward; offsets wrap the texture a whole number of
     # times per loop so the animation is seamless
@@ -363,37 +444,60 @@ def sea(t, edge, v, foam, swell, grid, chars, rgb):
         grain = grid.grain[i] - 0.5
         n = 0.5 + 2.0 * (lace - 0.5) + 0.35 * grain     # sharpened lace
         n = 0.0 if n < 0 else (1.0 if n > 1 else n)
-        if u < BREAK:
-            # open water: a faint background swell plus each wave's crest line
-            uu = u + 0.03 * (blot - 0.5)
-            crest = 0.35 * (0.5 + 0.5 * math.cos(2 * math.pi * ((uu - BREAK) / WAVELENGTH
-                                                                - loop * RIPPLES))) ** 2
-            for pos, size in crests:
-                z = (uu - pos) / 0.05
-                c = size * math.exp(-z * z)
-                if c > crest:
-                    crest = c
-            steep = u / BREAK if u > 0.0 else 0.0     # flat far out to sea
-            energy = (0.1 + 0.6 * steep * steep) * crest * (0.4 + blot)
-        else:
-            dist = -d                                   # distance to waterline
-            zone = min(1.0, (u - BREAK) / 0.10)
-            # big drifting foam patches across the surf zone
-            patch = (blot - 0.35) / 0.35
-            patch = 0.0 if patch < 0 else (1.0 if patch > 1 else patch)
-            energy = 0.75 * patch * zone
-            # swash: thick white foam riding the waterline
-            energy += 1.2 * math.exp(-dist / (0.12 if rushing else 0.07))
-            for pos, size, skew in bores:
-                b = pos + skew[s] + 0.04 * (blot - 0.5) - u
-                if b > -0.02:
-                    energy += size * (1.0 * math.exp(-abs(b) / 0.03)
-                                      + 0.35 * math.exp(-max(b, 0) / 0.12))
+        uu = u + 0.03 * (blot - 0.5)
+        si = s / 255
+
+        # wind chop: a few small crossing wave trains, each in drifting groups,
+        # dying away in the surf zone
+        lift = 0.0
+        calm = (BREAK + 0.05 - u) / 0.12
+        if calm > 0.0:
+            calm = 1.0 if calm > 1.0 else calm
+            for wl, slant, per, amp in CHOP:
+                c = 0.5 + 0.5 * math.cos(2 * math.pi * ((uu + slant * si) / wl - loop * per))
+                grp = 0.5 + 0.5 * math.sin(2 * math.pi * ((uu - slant * si) / (6 * wl)
+                                                          + 1.7 * si - loop * (per // 12)))
+                lift += amp * c * c * grp * calm
+
+        # surf zone: big drifting foam patches, and the swash riding the waterline
+        dist = -d
+        zone = (u - BREAK) / 0.10
+        zone = 0.0 if zone < 0 else (1.0 if zone > 1 else zone)
+        patch = (blot - 0.5) / 0.35
+        patch = 0.0 if patch < 0 else (1.0 if patch > 1 else patch)
+        energy = 0.5 * patch * zone
+        energy += 1.2 * math.exp(-dist / (0.12 if rushing else 0.07))
+
+        # the swells: a raised, brighter hump while unbroken, foam once broken
+        for pos, height, cap, bore, back, front in trains:
+            z = uu - pos[s]
+            if z > 0.3 or z < -0.5:
+                continue
+            h = height[s]
+            if h > 0.0:
+                r = z / (front if z > 0 else back)
+                g = math.exp(-r * r)
+                lift += h * g
+                energy += cap[s] * g * g
+            h = bore[s]
+            if h > 0.0:
+                b = pos[s] + 0.04 * (blot - 0.5) - u
+                # a bright front with a soft leading edge, and patchy foam
+                # left behind it
+                if b >= 0.0:
+                    energy += h * (math.exp(-b / 0.03)
+                                   + (0.1 + 0.5 * blot) * math.exp(-b / 0.16))
+                elif b > -0.06:
+                    r = b / 0.015
+                    energy += h * (1.1 + 0.5 * blot) * math.exp(-r * r)
+
         # foam breaks up into lace: more energy, more of the lace survives
         if energy > 1.3:
             energy = 1.3
+        if lift > 0.5:
+            lift = 0.5
         f = energy * 1.1 - 0.8 * (1.0 - n)
-        base = 0.12 + 0.24 * n * (0.6 + 0.8 * blot)     # water texture
+        base = 0.08 + 0.14 * n * (0.6 + 0.8 * blot) + lift * (0.35 + 0.4 * n)
         if f < base:
             f = base
 

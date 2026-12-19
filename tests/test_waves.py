@@ -93,6 +93,79 @@ class WavesTest(unittest.TestCase):
         # once it has dried, this wave has left no trace on the sand
         self.assertEqual(dried, without_w)
 
+    def test_swells_build_towards_shore(self):
+        # how much each open-water cell brightens and darkens over the loop,
+        # averaged in bands from the deep-water corner to the break: swells
+        # are faint far out and grow as they come in
+        grid = waves.Grid(100, 32)
+        hi = [0.0] * len(grid.cells)
+        lo = [1e9] * len(grid.cells)
+        for k in range(60):
+            _, rgb = waves.waves(k * waves.SECONDS / 60, grid)
+            for i, c in enumerate(rgb):
+                v = sum(c)
+                hi[i] = max(hi[i], v)
+                lo[i] = min(lo[i], v)
+        edge = waves.BREAK - 0.02
+        deep = min(u for (u, _, _, _) in grid.cells)
+        bands = [[] for _ in range(8)]
+        for i, (u, _, _, _) in enumerate(grid.cells):
+            if u < edge:
+                bands[min(7, int((u - deep) / (edge - deep) * 8))].append(hi[i] - lo[i])
+        amp = [sum(b) / len(b) for b in bands]
+        for a, b in zip(amp, amp[1:]):
+            self.assertGreater(b, 0.95 * a, amp)          # monotonic, give or take
+        self.assertGreater(amp[-1], 1.8 * amp[0], amp)
+
+    def test_swells_fade_in(self):
+        # every swell is born with no height far out to sea, and from frame
+        # to frame (24 fps) no part of it grows or turns to foam suddenly
+        sched = waves.schedule(waves.SWELL)
+        everyone = sched.waves + sched.minor
+        self.assertGreaterEqual(len(everyone), 15)
+        for w in everyone:
+            life = w.travel + w.appr
+            prev = None
+            for k in range(0, int(life * 24) + 1, 3):
+                t = w.start - life + 1e-6 + k / 24
+                alive = [o for o in everyone
+                         if -(o.appr + o.travel) <= sched.since(t, o) < 0]
+                pos, height, cap, bore, _, _ = waves.swells(t, sched)[alive.index(w)]
+                if k == 0:
+                    self.assertLess(max(height) + max(bore), 1e-6)
+                    self.assertLess(min(pos), waves.ORIGIN + 0.1)
+                if prev:
+                    step = max(max(abs(a - b) for a, b in zip(height, prev[0])),
+                                   max(abs(a - b) for a, b in zip(bore, prev[1])))
+                    self.assertLess(step, 0.1)            # over 3 frames
+                prev = (height, bore)
+
+    def test_no_sudden_foam_offshore(self):
+        # away from the shore, no cell goes from calm water to heavy foam
+        # between one frame and the next
+        grid = waves.Grid(100, 32)
+        calm, heavy = set(waves.FOAM[:4]), set(waves.FOAM[8:])
+        far = [i for i, (u, _, _, _) in enumerate(grid.cells) if u < waves.BREAK]
+        for start in range(0, 60, 4):
+            prev, _ = waves.waves(start, grid)
+            for k in range(1, 4):
+                cur, _ = waves.waves(start + k / 24, grid)
+                jumps = [i for i in far if prev[i] in calm and cur[i] in heavy]
+                self.assertEqual(jumps, [], (start, k))
+                prev = cur
+
+    def test_crests_are_broken(self):
+        # no swell is one even full-width front: along every crest some
+        # stretches stand much taller (or foam much more) than others
+        sched = waves.schedule(waves.SWELL)
+        for t in (5.0, 20.0, 36.5, 50.0):
+            trains = waves.swells(t, sched)
+            self.assertGreaterEqual(len(trains), 4)       # several swells at once
+            for pos, height, cap, bore, _, _ in trains:
+                for field in (height, bore):
+                    if max(field) > 0.05:
+                        self.assertLess(min(field), 0.5 * max(field))
+
     def test_zoom_scales_the_scene(self):
         near, far = waves.Grid(10, 4, 2), waves.Grid(10, 4, 4)
         for (u1, s1, x1, y1), (u2, s2, x2, y2) in zip(near.cells, far.cells):
